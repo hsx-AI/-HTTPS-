@@ -429,6 +429,61 @@ def write_lf_copy(source: Path, destination: Path, allowed_roots: Iterable[Path 
     return destination
 
 
+def filter_ssh_extra_args_without_tty(extra_args: Iterable[str] | None) -> list[str]:
+    """Remove -t/-tt and -o RequestTTY=* so a leading -T cannot be overridden."""
+    if not extra_args:
+        return []
+    args = [str(a) for a in extra_args]
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if re.fullmatch(r'-t+', arg):
+            i += 1
+            continue
+        if arg == '-o' and i + 1 < len(args):
+            opt = args[i + 1]
+            if re.match(r'(?i)^RequestTTY=', opt):
+                i += 2
+                continue
+            out.extend([arg, opt])
+            i += 2
+            continue
+        if re.match(r'(?i)^-oRequestTTY=', arg):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+def build_readonly_probe_ssh_argv(
+    *,
+    target: str,
+    remote_command: str,
+    extra_args: Iterable[str] | None = None,
+) -> list[str]:
+    """Argv after ssh.exe for readonly probe: always -T, never -tt, stdout-only capture in PS."""
+    return ['-T', *filter_ssh_extra_args_without_tty(extra_args), target, remote_command]
+
+
+def build_sudo_stage_ssh_argv(
+    *,
+    target: str,
+    remote_command: str,
+    request_tty: bool = True,
+    extra_args: Iterable[str] | None = None,
+) -> list[str]:
+    """Argv after ssh.exe for sudo mkdir/check/apply: keep -tt when configured."""
+    args: list[str] = []
+    if request_tty:
+        args.append('-tt')
+    if extra_args:
+        args.extend(str(a) for a in extra_args)
+    args.extend([target, remote_command])
+    return args
+
+
 def build_entry_forward_params(
     *,
     config_path: str,

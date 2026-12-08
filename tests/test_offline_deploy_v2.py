@@ -517,6 +517,55 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
         self.assertNotIn('"bash -s"', text)
         self.assertIn('exit=$probeExit', text)
 
+    def test_ssh_stage_tty_and_output_handling_split(self):
+        text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
+        # Probe function body: fixed -T, no 2>&1, exit saved before Fail/logging side effects.
+        probe_start = text.index('function Invoke-RemoteProbe')
+        probe_end = text.index('function Ensure-NqdV2RemoteInboxConfig')
+        probe = text[probe_start:probe_end]
+        self.assertIn("$sshArgs = @('-T')", probe)
+        self.assertIn('Get-NqdSshExtraArgsWithoutTty', probe)
+        self.assertIn('$output = & $SshExe @sshArgs', probe)
+        self.assertNotRegex(probe, r'&\s*\$SshExe\s+@sshArgs\s+2>&1')
+        self.assertNotIn('[bool]$RequestTty', probe)
+        self.assertIn('$probeExit = $LASTEXITCODE', probe)
+        self.assertLess(probe.index('$probeExit = $LASTEXITCODE'), probe.index('if ($probeExit -ne 0)'))
+        self.assertLess(probe.index('if ($probeExit -ne 0)'), probe.index('Set-Content -LiteralPath $OutFile'))
+
+        # Sudo stages keep -tt and do not capture interactive streams.
+        publish_start = text.index('function Publish-And-DeployV2')
+        publish = text[publish_start:]
+        self.assertIn("if ($RequestTty) { $sshMk += '-tt' }", publish)
+        self.assertIn("if ($RequestTty) { $sshCheck += '-tt' }", publish)
+        self.assertIn("if ($RequestTty) { $sshApply += '-tt' }", publish)
+        self.assertNotRegex(publish, r'&\s*\$SshExe\s+@ssh\w+\s+2>&1')
+        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshMk\b')
+        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshCheck\b')
+        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshApply\b')
+        self.assertIn('$NqdSshRequestTty = $true', text)
+
+        # Contract helpers: probe strips tty-enabling extras; sudo keeps -tt.
+        cmd = lib.build_ssh_encoded_bash_command('echo ok\n')
+        probe_argv = lib.build_readonly_probe_ssh_argv(
+            target='zns@10.32.116.87',
+            remote_command=cmd,
+            extra_args=['-tt', '-o', 'RequestTTY=force', '-i', r'C:\keys\nqd'],
+        )
+        self.assertEqual('-T', probe_argv[0])
+        self.assertNotIn('-tt', probe_argv)
+        self.assertNotIn('RequestTTY=force', probe_argv)
+        self.assertIn('-i', probe_argv)
+        self.assertEqual(cmd, probe_argv[-1])
+
+        sudo_argv = lib.build_sudo_stage_ssh_argv(
+            target='zns@10.32.116.87',
+            remote_command="sudo bash /x --check /y",
+            request_tty=True,
+            extra_args=['-i', r'C:\keys\nqd'],
+        )
+        self.assertEqual('-tt', sudo_argv[0])
+        self.assertIn('-i', sudo_argv)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -131,22 +131,46 @@ function Get-NqdPythonTool {
   Fail '需要本机 Python 以构造 SSH 探测命令 / 配置兼容（不用于服务器运行）'
 }
 
+function Get-NqdSshExtraArgsWithoutTty {
+  # Strip options that would re-enable a TTY for readonly probe (-T must win).
+  param([string[]]$ExtraArgs)
+  if ($null -eq $ExtraArgs -or $ExtraArgs.Count -eq 0) { return @() }
+  $out = New-Object System.Collections.Generic.List[string]
+  for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
+    $arg = [string]$ExtraArgs[$i]
+    if ($arg -match '^-t+$') { continue }
+    if ($arg -match '^-o$' -and ($i + 1) -lt $ExtraArgs.Count) {
+      $opt = [string]$ExtraArgs[$i + 1]
+      if ($opt -match '(?i)^RequestTTY=') {
+        $i++
+        continue
+      }
+      $out.Add($arg) | Out-Null
+      $out.Add($opt) | Out-Null
+      $i++
+      continue
+    }
+    if ($arg -match '(?i)^-oRequestTTY=') { continue }
+    $out.Add($arg) | Out-Null
+  }
+  return @($out.ToArray())
+}
+
 function Invoke-RemoteProbe {
   param(
     [string]$SshExe,
     [string]$Target,
     [string[]]$ExtraArgs,
-    [bool]$RequestTty,
     [string]$OutFile,
     [string]$LibPath
   )
 
-  Write-Step 'SSH 查询核电 Python 与正式 venv pip list（只读；不读环境文件/凭据）'
-  Write-Host '如提示，请输入 SSH 密码（不会写入配置或日志）。' -ForegroundColor Yellow
+  Write-Step 'SSH 查询核电 Python 与正式 venv pip list（只读；固定 -T；不读环境文件/凭据）'
+  Write-Host '如提示，请在控制台输入 SSH 密码（stderr 不捕获，不会写入配置或日志）。' -ForegroundColor Yellow
   if (-not (Test-Path -LiteralPath $LibPath)) { Fail "缺少 $LibPath" }
 
   $py = Get-NqdPythonTool
-  # Single remote argv: base64-decode LF probe script | bash. Not bash -s, not stdin from PS args.
+  # Single remote argv: base64 payload decoded by python3 then exec bash -c.
   $remoteCmd = & $py $LibPath build-ssh-probe-command --verify
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteCmd)) {
     Fail '构造 SSH 探测命令失败'
@@ -159,20 +183,30 @@ function Invoke-RemoteProbe {
     Fail 'SSH 探测命令意外包含凭据形态内容，已中止'
   }
 
-  $sshArgs = @()
-  if ($RequestTty) { $sshArgs += '-tt' }
-  $sshArgs += $ExtraArgs
-  # Exactly two trailing args for OpenSSH: destination, then ONE remote command string.
+  # Readonly probe always disables TTY. Do not inherit NqdSshRequestTty / -tt.
+  $safeExtra = Get-NqdSshExtraArgsWithoutTty -ExtraArgs $ExtraArgs
+  $sshArgs = @('-T')
+  $sshArgs += $safeExtra
+  # Exactly: destination, then ONE remote command string.
   $sshArgs += @($Target, $remoteCmd)
 
-  $output = & $SshExe @sshArgs 2>&1
+  # Capture stdout only. Keep stderr / password prompts on the console (no 2>&1).
+  $output = & $SshExe @sshArgs
   $probeExit = $LASTEXITCODE
-  $text = ($output | ForEach-Object { "$_" }) -join "`n"
+  if ($probeExit -ne 0) {
+    Fail "SSH 查询服务器环境失败（exit=$probeExit）。探测为只读；未修改正式环境。"
+  }
+
+  $text = ''
+  if ($null -ne $output) {
+    if ($output -is [System.Array]) {
+      $text = ($output | ForEach-Object { "$_" }) -join "`n"
+    } else {
+      $text = [string]$output
+    }
+  }
   Set-Content -LiteralPath $OutFile -Value $text -Encoding UTF8
 
-  if ($probeExit -ne 0) {
-    Fail "SSH 查询服务器环境失败（exit=$probeExit）。探测为只读；未修改正式环境。输出已写入 $OutFile"
-  }
   if ($text -match 'NQD_VENV_MISSING') {
     Fail "服务器正式 venv 不存在（/srv/nuclear-quality-dashboard/venv）。输出已写入 $OutFile"
   }
@@ -455,21 +489,25 @@ function Publish-And-DeployV2 {
 
   Write-Host '远程步骤支持交互式 SSH/sudo 密码；不使用 BatchMode，不在配置中保存密码。' -ForegroundColor Yellow
 
+  # sudo 阶段：按配置保留 -tt，直接连接控制台；不要捕获或合并交互输出。
   Write-Step "确保远端核电部署目录存在：$RemoteDir"
   $sshMk = @()
   if ($RequestTty) { $sshMk += '-tt' }
   $sshMk += $extra
   $sshMk += @($target, "sudo mkdir -p '$RemoteDir' && sudo chown ${SshUser}: '${RemoteDir}'")
   & $SshExe @sshMk
-  if ($LASTEXITCODE -ne 0) { Fail '无法准备远端 deploy-inbox' }
+  $mkExit = $LASTEXITCODE
+  if ($mkExit -ne 0) { Fail "无法准备远端 deploy-inbox（exit=$mkExit）" }
 
   Write-Step "SCP 上传发布包到 ${target}:$remotePackage"
   & $ScpExe @extra $PackagePath "${target}:$remotePackage"
-  if ($LASTEXITCODE -ne 0) { Fail 'scp 上传发布包失败' }
+  $scpPkgExit = $LASTEXITCODE
+  if ($scpPkgExit -ne 0) { Fail "scp 上传发布包失败（exit=$scpPkgExit）" }
 
   Write-Step "SCP 上传 V2 离线脚本到 ${target}:$remoteScript"
   & $ScpExe @extra $OfflineScriptPath "${target}:$remoteScript"
-  if ($LASTEXITCODE -ne 0) { Fail 'scp 上传 update-linux-offline-v2.sh 失败' }
+  $scpScriptExit = $LASTEXITCODE
+  if ($scpScriptExit -ne 0) { Fail "scp 上传 update-linux-offline-v2.sh 失败（exit=$scpScriptExit）" }
 
   Write-Step '远端 --check（不更新正式程序/venv，不迁移，不重启）'
   $sshCheck = @()
@@ -477,7 +515,8 @@ function Publish-And-DeployV2 {
   $sshCheck += $extra
   $sshCheck += @($target, "sudo bash '$remoteScript' --check '$remotePackage'")
   & $SshExe @sshCheck
-  if ($LASTEXITCODE -ne 0) { Fail '远端 --check 失败' }
+  $checkExit = $LASTEXITCODE
+  if ($checkExit -ne 0) { Fail "远端 --check 失败（exit=$checkExit）" }
 
   if ($CheckOnly) {
     Write-Host 'PreflightOnly：检查完成，不进入正式部署。' -ForegroundColor Green
@@ -498,8 +537,9 @@ function Publish-And-DeployV2 {
   $sshApply += $extra
   $sshApply += @($target, "sudo bash '$remoteScript' --apply '$remotePackage'")
   & $SshExe @sshApply
-  if ($LASTEXITCODE -ne 0) {
-    Fail '远端 --apply 失败。请查看失败阶段；代码可从 releases/previous-v2-* 恢复，数据库需从 backups 手工恢复。'
+  $applyExit = $LASTEXITCODE
+  if ($applyExit -ne 0) {
+    Fail "远端 --apply 失败（exit=$applyExit）。请查看失败阶段；代码可从 releases/previous-v2-* 恢复，数据库需从 backups 手工恢复。"
   }
 }
 
@@ -572,11 +612,11 @@ Ensure-RepoV2 -Root $NqdWorkRoot -Url $NqdRepoUrl -DirName $NqdRepoDirName -Bran
 $probeFile = Join-Path $logsRoot ("server-probe-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $probeLib = Join-Path $RepoPath 'deploy\nqd_offline_v2_lib.py'
 if (-not $PackageOnly) {
+  # Readonly probe ignores NqdSshRequestTty and always uses -T (sudo stages still use -tt below).
   $probeText = Invoke-RemoteProbe `
     -SshExe $NqdSshExe `
     -Target "$NqdSshUser@$NqdSshHost" `
     -ExtraArgs (Get-NqdSshExtraArgs) `
-    -RequestTty ([bool]$NqdSshRequestTty) `
     -OutFile $probeFile `
     -LibPath $probeLib
   if ($probeText -notmatch '"python": "3\.12') {
