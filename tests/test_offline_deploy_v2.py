@@ -806,6 +806,47 @@ class ScriptPresenceTests(unittest.TestCase):
         # bash syntax
         for rel in ('update-linux-offline-v2.sh', 'nqd-wsl-prepare-wheels-v2.sh', 'nqd-env-probe-v2.sh'):
             subprocess.check_call(['bash', '-n', str(deploy / rel)])
+        offline_v2 = (deploy / 'update-linux-offline-v2.sh').read_text(encoding='utf-8')
+        self.assertIn('grant_service_user_temp_access', offline_v2)
+        self.assertIn('validate_deps_compare_json', offline_v2)
+        self.assertIn('run_capture_rc', offline_v2)
+        # set +e around compare-reqs is insufficient under ERR trap; if/else is required.
+        deps_block = offline_v2.split("step='依赖对比'", 1)[1].split("step='迁移条件预检", 1)[0]
+        self.assertNotRegex(deps_block, r'(?m)^[^#\n]*\bset \+e\b')
+        self.assertIn('cmp_rc=$?', deps_block)
+        self.assertIn('validate_deps_compare_json', deps_block)
+        self.assertIn("venv_action='rebuild'", deps_block)
+        self.assertIn('on_error "$cmp_rc"', deps_block)
+        self.assertNotIn('chmod /srv/nuclear-quality-dashboard', offline_v2)
+
+
+class OfflineV2BashErrtrapTests(unittest.TestCase):
+    """Real bash execution under set -Eeuo pipefail + ERR trap (not bash -n)."""
+
+    SCRIPT = ROOT / 'tests' / 'test_update_linux_offline_v2_errtrap.sh'
+
+    def test_errtrap_compare_rc_and_access_chain(self):
+        self.assertTrue(self.SCRIPT.is_file())
+        env = os.environ.copy()
+        env['NQD_TEST_PYTHON'] = sys.executable
+        proc = subprocess.run(
+            ['bash', str(self.SCRIPT)],
+            cwd=str(ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        detail = (proc.stdout or '') + '\n' + (proc.stderr or '')
+        self.assertEqual(0, proc.returncode, detail)
+        self.assertIn('RESULT OK', proc.stdout)
+        self.assertIn('compare-reqs 0 -> reuse under ERR trap', proc.stdout)
+        self.assertIn('compare-reqs 2 -> candidate under ERR trap', proc.stdout)
+        self.assertIn('other compare error stops', proc.stdout)
+        self.assertIn('corrupt JSON on rc 2 stops', proc.stdout)
+        self.assertIn('non-owner blocked at extract_root', proc.stdout)
+        self.assertIn('service uid can reach wheel after grant', proc.stdout)
+        self.assertIn('DEPLOY_ROOT stays mode 750', proc.stdout)
 
 
 class WindowsFixTests(unittest.TestCase):

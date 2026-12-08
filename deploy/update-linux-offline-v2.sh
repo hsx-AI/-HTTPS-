@@ -60,6 +60,74 @@ safe_rm_rf() {
   rm -rf "$path"
 }
 
+# mktemp -d as root is typically 0700. chown of a nested payload alone cannot let the
+# service user traverse extract_root. Only grant access on this release's temp trees;
+# never chmod the production 750 DEPLOY_ROOT itself or alter zns groups/sudoers.
+grant_service_user_temp_access() {
+  local label=$1 path=$2
+  local root abs
+  assert_under_deploy_root "$label" "$path"
+  root=$(readlink -f "$DEPLOY_ROOT")
+  abs=$(readlink -f "$path")
+  case $abs in
+    "$root/releases/.extract-v2-"*|"$root/releases/.candidate-venv-"*) ;;
+    *) fail "拒绝调整非本次临时目录权限：$abs" ;;
+  esac
+  [[ -d $abs ]] || fail "临时目录不存在：$abs"
+  chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$abs"
+  # u=rwX,g=rX,o=: dirs become 750-style (X=>x on dirs), files owner-readable; no world access.
+  # Avoid find -exec here so grant stays reliable under restricted environments.
+  chmod -R u=rwX,g=rX,o= "$abs"
+}
+
+# Capture a command's real exit status under set -Eeuo pipefail + ERR trap.
+# Non-zero status inside if/else does not trip ERR; never use set +e / ! inversion here.
+run_capture_rc() {
+  "$@"
+}
+
+validate_deps_compare_json() {
+  local path=$1 expected=$2
+  [[ -s $path ]] || fail "依赖对比 JSON 为空或不存在：$path"
+  "$DEPLOY_PYTHON" - "$path" "$expected" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+expected = sys.argv[2]
+try:
+    raw = path.read_text(encoding='utf-8')
+except OSError as exc:
+    raise SystemExit(f'cannot read deps compare json: {exc}') from exc
+if not raw.strip():
+    raise SystemExit('deps compare json is empty')
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError as exc:
+    raise SystemExit(f'deps compare json is corrupt: {exc}') from exc
+if not isinstance(data, dict):
+    raise SystemExit('deps compare json must be an object')
+if 'satisfied' not in data or 'missing' not in data:
+    raise SystemExit('deps compare json missing satisfied/missing')
+if not isinstance(data['missing'], list):
+    raise SystemExit('deps compare missing must be a list')
+satisfied = data['satisfied']
+if not isinstance(satisfied, bool):
+    raise SystemExit('deps compare satisfied must be boolean')
+if expected == 'satisfied':
+    if satisfied is not True:
+        raise SystemExit('deps compare exit 0 but satisfied is not true')
+    if data['missing']:
+        raise SystemExit('deps compare exit 0 but missing is not empty')
+elif expected == 'missing':
+    if satisfied is not False:
+        raise SystemExit('deps compare exit 2 but satisfied is not false')
+    if not data['missing']:
+        raise SystemExit('deps compare exit 2 but missing list is empty')
+else:
+    raise SystemExit(f'unknown expected mode: {expected}')
+print('deps-compare json OK')
+PY
+}
+
 restore_tree() {
   local live=$1 backup=$2
   assert_under_deploy_root restore-live "$live"
@@ -176,6 +244,8 @@ fi
 [[ -n $payload ]] || fail '发布包缺少 META.json；请使用 deploy-nqd-v2 生成的版本化包'
 [[ -f $payload/deploy/nqd_offline_v2_lib.py ]] || fail '发布包缺少 deploy/nqd_offline_v2_lib.py'
 LIB="$payload/deploy/nqd_offline_v2_lib.py"
+# Allow nuclear-dashboard to traverse extract_root (mktemp 0700) and read package contents.
+grant_service_user_temp_access extract-temp "$extract_root"
 
 step='校验发布包完整性'
 "$DEPLOY_PYTHON" "$LIB" verify-stage "$payload"
@@ -237,22 +307,44 @@ need_kb=$(( pkg_kb * 4 + 1024 * 200 ))
 step='依赖对比'
 live_pip=$("$DEPLOY_ROOT/venv/bin/python" -m pip list --format=freeze)
 printf '%s\n' "$live_pip" >"$payload/.live-pip-freeze.txt"
-set +e
-"$DEPLOY_PYTHON" "$LIB" compare-reqs "$payload/dashboard_api/requirements.txt" "$payload/.live-pip-freeze.txt" >"$payload/.deps-compare.json"
-cmp_rc=$?
-set -e
-if [[ $cmp_rc -ne 0 && $cmp_rc -ne 2 ]]; then
-  fail "依赖对比失败（退出码 $cmp_rc）；请检查 requirements 是否含不支持的写法"
+deps_compare_json=$payload/.deps-compare.json
+cmp_rc=0
+# if/else keeps exit 2 from tripping ERR under set -E; disabling errexit alone does NOT.
+if run_capture_rc "$DEPLOY_PYTHON" "$LIB" compare-reqs \
+  "$payload/dashboard_api/requirements.txt" \
+  "$payload/.live-pip-freeze.txt" >"$deps_compare_json"
+then
+  cmp_rc=0
+else
+  cmp_rc=$?
 fi
 deps_ok=0
-[[ $cmp_rc -eq 0 ]] && deps_ok=1
 venv_action='reuse'
 candidate_venv=''
+case $cmp_rc in
+  0)
+    validate_deps_compare_json "$deps_compare_json" satisfied
+    deps_ok=1
+    venv_action='reuse'
+    printf '依赖对比：满足（退出码 0），复用正式 venv。\n'
+    ;;
+  2)
+    validate_deps_compare_json "$deps_compare_json" missing
+    deps_ok=0
+    venv_action='rebuild'
+    printf '依赖对比：缺依赖（退出码 2），进入隔离候选环境准备。\n'
+    ;;
+  *)
+    printf '依赖对比失败（退出码 %s）；保留原始退出码，不把该失败断言成缺兼容 wheel。请检查 requirements 与对比输出。\n' "$cmp_rc" >&2
+    on_error "$cmp_rc"
+    ;;
+esac
 if [[ $deps_ok -eq 0 ]]; then
-  venv_action='rebuild'
   step='准备隔离候选虚拟环境（不切换正式 venv）'
   candidate_venv=$(mktemp -d "$DEPLOY_ROOT/releases/.candidate-venv-XXXXXX")
-  chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$payload" "$candidate_venv"
+  grant_service_user_temp_access candidate-venv "$candidate_venv"
+  # Payload may have gained root-owned compare artifacts; refresh extract tree access only.
+  grant_service_user_temp_access extract-temp "$extract_root"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$candidate_venv"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip install --no-index --find-links="$payload/python-wheels" -r "$payload/dashboard_api/requirements.txt"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip check
@@ -263,7 +355,8 @@ else
 fi
 
 step='迁移条件预检（只读，不执行迁移）'
-chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$payload"
+# Refresh temp-tree access for root-written artifacts; do not chmod live app/dist/venv.
+grant_service_user_temp_access extract-temp "$extract_root"
 runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
   PYTHONPATH="$payload" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" ECS_DB_PATH="$ECS_DB_PATH" CGN_DB_PATH="$CGN_DB_PATH" \
   "$DEPLOY_PYTHON" -m dashboard_api.migrations --plan "$PLAN_CATALOG_PATH" >"$payload/.migration-plan.json"
