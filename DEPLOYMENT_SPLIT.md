@@ -1,6 +1,17 @@
 # Windows 公网采集端与 Ubuntu 内网看板部署
 
-## Ubuntu 今后的唯一更新入口
+## 两套兼容的看板更新入口
+
+**原部署方式继续保留；Windows 离线部署为新增入口。** 两套方式更新同一套核电质量看板，共用线上目录、systemd、Nginx、Python 环境与数据库结构，互不取代。
+
+| 入口 | 谁用 | 命令 | Ubuntu 是否需要外网 |
+|---|---|---|---|
+| 原入口 | 同事按现有习惯 | 服务器 Git 检出目录：`sudo ./deploy/update-linux.sh` | 需要（git / npm / pip） |
+| 新增离线入口 | 工位 Windows 远程发布 | Windows：`.\deploy\deploy-nqd-windows.ps1`；服务器：`sudo bash /tmp/update-linux-offline.sh /tmp/nqd-release-*.tgz` | 不需要 |
+
+当前看板服务器（离线入口默认值）：IP `10.32.116.87`，SSH 用户 `zns`；后端 `/srv/nuclear-quality-dashboard/app`，前端 `/srv/nuclear-quality-dashboard/web/dist`，venv `/srv/nuclear-quality-dashboard/venv`，数据 `/srv/nuclear-quality-dashboard/data`，环境 `/etc/nuclear-quality-dashboard.env`，服务 `nuclear-quality-dashboard-api.service`，网页 `8090`，API `8787`。Python **3.12.3**。前端继续使用相对路径 `/api`。
+
+### 原入口（保留）
 
 在服务器的本项目 Git 检出目录执行：
 
@@ -8,7 +19,41 @@
 sudo ./deploy/update-linux.sh
 ```
 
-Mac 上完成开发和本地验收后，用 GitHub Desktop 提交并推送。Ubuntu 只运行上面这条命令。脚本以配置的分支从 `origin` 拉取并快进检出目录，归档 **Git 跟踪的源码** 到独立发布目录；然后执行 `npm ci`、Vue 构建、在新发布目录创建 Python 虚拟环境并安装 `dashboard_api/requirements.txt`（包括 PDF 导入用的 `pdfplumber`）、检查依赖，备份并升级清单 SQLite，切换后端、前端和虚拟环境，更新服务模板，重启并检查 API 与首页。`reportlab` 仅用于本地生成测试 PDF，不装到服务器运行环境。重复执行同一版本不会重复执行已登记的数据库迁移。
+Mac 上完成开发和本地验收后，用 GitHub Desktop 提交并推送。同事继续只运行上面这条命令即可。脚本以配置的分支从 `origin` 拉取并快进检出目录，归档 **Git 跟踪的源码** 到独立发布目录；然后执行 `npm ci`、Vue 构建、在新发布目录创建 Python 虚拟环境并安装 `dashboard_api/requirements.txt`（包括 PDF 导入用的 `pdfplumber`）、检查依赖，备份并升级清单 SQLite，切换后端、前端和虚拟环境，更新服务模板，重启并检查 API 与首页。`reportlab` 仅用于本地生成测试 PDF，不装到服务器运行环境。重复执行同一版本不会重复执行已登记的数据库迁移。
+
+### 新增入口：Windows 远程离线部署
+
+适用：Ubuntu 不能访问外网，由工位 Windows（工作目录与 AI 评标系统分开，例如 `D:\NQD-Deploy`）取公开仓库、构建前端、准备 Linux cp312 离线依赖、生成版本化发布包，再 SCP/SSH 完成更新。
+
+1. **首次在 Windows 准备（只需一次）**
+   - 安装 Git、Node.js/npm、Python 3（仅作 `pip download` 工具）、OpenSSH 客户端。确认本机能 `ssh zns@10.32.116.87` 用**交互式密码**登录即可；脚本默认也用交互式 SSH/sudo 密码提示，**不要求**公钥或免密 sudo。公钥 / ssh-agent、NOPASSWD 仅为可选项。密码不要写入仓库、配置或发布包。
+   - 工作目录与 AI 评标系统分开，例如：
+
+```powershell
+mkdir D:\NQD-Deploy
+cd D:\NQD-Deploy
+git clone https://github.com/hsx-AI/-HTTPS-.git nuclear-quality-dashboard-src
+Copy-Item .\nuclear-quality-dashboard-src\deploy\offline-windows.conf.example.ps1 .\offline-windows.conf.ps1
+# 按需编辑 offline-windows.conf.ps1（默认主机 10.32.116.87、用户 zns）
+```
+
+   - 服务器仍使用与原入口相同的 `/etc/nuclear-quality-dashboard-deploy.conf`（参见 `deploy/update-linux.conf.example`），路径与服务名保持现网不变。
+
+2. **以后每次在 Windows 执行的一条命令**
+
+```powershell
+D:\NQD-Deploy\nuclear-quality-dashboard-src\deploy\deploy-nqd-windows.ps1 -ConfigPath D:\NQD-Deploy\offline-windows.conf.ps1
+```
+
+该命令会：fetch 选定提交 → `npm ci` / `npm run build` → 按 Python **3.12** 下载 `manylinux` 轮子 → 生成 `D:\NQD-Deploy\packages\nqd-release-*.tgz`（含程序、`dist`、迁移相关代码、离线依赖与部署模板；**不含** `data/` 与凭据）→ SCP 上传 → SSH 调用 `update-linux-offline.sh` 做检查、备份、迁移、发布、重启与验收。
+
+仅打包不上传时加 `-PackageOnly`。服务器侧也可手工执行：
+
+```bash
+sudo bash /tmp/update-linux-offline.sh /tmp/nqd-release-时间-提交.tgz
+```
+
+离线脚本与原入口一样切换 `app/dashboard_api`、`web/dist`、`venv`，并保留 `data/`、`/etc/nuclear-quality-dashboard.env` 中的业务库、上传清单、动态历史、环境配置和同步令牌，以保护 Windows 采集与整库推送。失败时打印具体步骤；**代码恢复**使用 `releases/previous-*` 回退程序与服务模板；**数据库恢复**需停服务后从 `backups/` 手工恢复，脚本不会自动回滚库，以免覆盖切换后的新业务写入。
 
 ### 首次接入必须核对
 
@@ -20,7 +65,7 @@ Mac 上完成开发和本地验收后，用 GitHub Desktop 提交并推送。Ubu
 
 脚本输出停下的步骤。依赖安装、前端构建或迁移失败时不会切换线上程序；Git 检出目录可能已经快进，但线上仍服务旧版。每次有待执行迁移时，脚本用 SQLite backup API 在部署根目录的 `backups/` 留下升级前快照。切换后的服务或健康检查失败时，脚本会尝试恢复上一版程序、网页、虚拟环境和服务模板，并重启旧服务；旧版保存在 `releases/previous-时间-提交号/`。**数据库不会自动回滚**，以免覆盖切换期间的新业务写入；确需恢复时先停服务，核对备份时间和数据，再按本页“清单与备注备份”流程恢复。失败后查看 `journalctl -u 服务名`，修复原因，再运行同一条命令。
 
-脚本不处理 `data/`、Windows 采集端数据库或口令文件；它只读取服务环境文件中的数据库路径来运行迁移。不要把真实 PDF、SQLite、备份、Mac `.venv`、`node_modules` 或演示数据加入 Git。下面的分步传输说明保留供首次装机或应急排障参考，日常更新统一使用上述入口。
+原入口与离线入口都不处理（不覆盖）`data/`、Windows 采集端数据库或口令文件；它们只读取服务环境文件中的数据库路径来运行迁移。不要把真实 PDF、SQLite、备份、Mac `.venv`、`node_modules` 或演示数据加入 Git。下面的分步传输说明保留供首次装机或应急排障参考；日常更新使用上方「原入口」或「新增离线入口」。
 
 ## 网络和数据流
 

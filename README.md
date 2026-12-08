@@ -20,7 +20,12 @@ Windows 每轮成功入库后通过 SQLite backup API 生成一致性快照并�
 
 ## 部署
 
-Mac 本地验收并通过 GitHub Desktop 推送后，Ubuntu 从已配置的 Git 检出目录执行唯一更新命令 `sudo ./deploy/update-linux.sh`。首次接入核对、失败恢复、Windows 与 Ubuntu 配置见 [DEPLOYMENT_SPLIT.md](DEPLOYMENT_SPLIT.md)。Ubuntu 文件模板位于 `deploy/`。Pusher 中已有的内网地址是 `10.42.60.230`；示例使用 `http://10.42.60.230:8787`，若质量看板 Ubuntu 服务器 IP 不同，改 Windows 的 `lan_sync_config.json`。
+Mac 本地验收并通过 GitHub Desktop 推送后，可用两套兼容入口更新同一套看板（**原方式保留，Windows 离线为新增**）：
+
+- **原入口**：Ubuntu Git 检出目录执行 `sudo ./deploy/update-linux.sh`。
+- **新增离线入口**：工位 Windows（如 `D:\NQD-Deploy`）执行 `.\deploy\deploy-nqd-windows.ps1`，由 `deploy/update-linux-offline.sh` 在 Ubuntu 离线应用发布包。
+
+首次接入核对、失败恢复、Windows 与 Ubuntu 配置见 [DEPLOYMENT_SPLIT.md](DEPLOYMENT_SPLIT.md)。Ubuntu 文件模板位于 `deploy/`。当前看板服务器 IP 为 `10.32.116.87`；历史文档中的 `10.42.60.230` 仅为旧示例，若采集端推送地址不同，改 Windows 的 `lan_sync_config.json`。
 
 ## Windows 公网采集端
 
@@ -59,7 +64,7 @@ Linux 端仅部署 `dashboard_api/` 和构建后的 `nuclear-quality-dashboard/d
 - “最新审批流程时间”仅显示源数据中同名字段（或“最新审批时间”）及唯一匹配清单中的值，标明来源；当前 Windows 采集字段未提供该时间，缺失时显示“未提供”。不会使用创建时间、抓取时间或普通字段变更时间代替审批时间。
 - 流程追踪支持搜索、翻页和选择计划；右侧只显示被选中计划的字段变更，并独立分页。供方分析可进入该供方的清单执行对比。
 
-导入和编号修改需要管理员配置 `DASHBOARD_ADMIN_TOKEN`，页面输入的维护口令只留在当前页面内存中，不存浏览器持久存储。不要复用 Windows 的 `LAN_SYNC_TOKEN`。清单及备注写入独立的 `PLAN_CATALOG_PATH`（默认在接收数据库旁边的 `quality_plan_catalog.db`），Windows 新快照不会覆盖它。自动更新入口与备份方法见 [部署说明](DEPLOYMENT_SPLIT.md#ubuntu-今后的唯一更新入口)。
+导入和编号修改需要管理员配置 `DASHBOARD_ADMIN_TOKEN`，页面输入的维护口令只留在当前页面内存中，不存浏览器持久存储。不要复用 Windows 的 `LAN_SYNC_TOKEN`。清单及备注写入独立的 `PLAN_CATALOG_PATH`（默认在接收数据库旁边的 `quality_plan_catalog.db`），Windows 新快照不会覆盖它。自动更新入口与备份方法见 [部署说明](DEPLOYMENT_SPLIT.md#两套兼容的看板更新入口)。
 
 ### 回归验证
 
