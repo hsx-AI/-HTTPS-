@@ -574,8 +574,12 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
         self.assertIn('nqd-v2-ps-helpers.ps1', text)
         self.assertIn('Ensure-NqdV2RemoteInboxConfig', helpers)
         self.assertIn('Invoke-NqdNative', helpers)
+        self.assertIn('Clear-NqdLastExitCode', helpers)
+        self.assertIn('Get-NqdLastExitCodeOrMissing', helpers)
         self.assertIn('StdoutText', helpers)
         self.assertIn('migrate-remote-inbox-config', helpers)
+        self.assertIn(r"\.py$", helpers)  # refuses launching .py as FilePath
+        self.assertNotIn('if ($null -eq $code) { $code = 0 }', helpers)
         self.assertIn('[ref]$Result', text)
         self.assertIn('-Result ([ref]$probeSummary)', text)
         self.assertNotIn('$script:NqdProbeSummary = Invoke-RemoteProbe', text)
@@ -583,6 +587,13 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
         self.assertIn('/home/zns/nqd-deploy', text)
         self.assertNotIn('build-ssh-probe-command', text)
         self.assertNotIn('base64.b64decode', text)
+
+        ps_test = (ROOT / 'tests/test_nqd_v2_powershell_returns.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('-PythonExe $py', ps_test)
+        self.assertIn('-LibPath $mockPy', ps_test)
+        self.assertNotIn('-PythonExe $mockPy', ps_test)
+        self.assertIn("ArgumentList @($mockPy,", ps_test)
+        self.assertIn('@(Get-ChildItem', ps_test)
 
         probe_start = text.index('function Invoke-RemoteProbe')
         probe_end = text.index('function Build-FrontendV2')

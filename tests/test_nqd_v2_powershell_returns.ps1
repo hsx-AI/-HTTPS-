@@ -1,12 +1,15 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Real PowerShell regression for V2 return-value purity (stdout pollution).
+  Real PowerShell regression for V2 return-value purity and native exit codes.
 
 .DESCRIPTION
   Dot-sources deploy/nqd-v2-ps-helpers.ps1 and exercises Ensure-NqdV2RemoteInboxConfig,
-  wheel/package result builders, and probe decision reading with a noisy mock helper
-  that prints status lines + JSON (simulating Python/WSL log pollution).
+  Invoke-NqdNative exit-code handling, wheel/package result builders, and probe decisions.
+
+  Always launches mock/real Python tools as:
+    & <py|python|python3> <script.py> <args...>
+  Never passes a .py path as -PythonExe / -FilePath.
 
   Run on Windows PowerShell 5.1 or pwsh:
     powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_nqd_v2_powershell_returns.ps1
@@ -45,13 +48,25 @@ if (-not (Test-Path -LiteralPath $helpers)) {
 }
 . $helpers
 
+$py = $null
+foreach ($c in @('py', 'python', 'python3')) {
+  if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break }
+}
+if ($null -eq $py) {
+  throw '需要本机 py/python/python3 运行 PowerShell 回归（不要把 .py 当作可执行程序）'
+}
+
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nqd-ps-return-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
   $mockPy = Join-Path $tmp 'mock-nqd-tool.py'
   $realLib = Join-Path $repoRoot 'deploy\nqd_offline_v2_lib.py'
-  # Noisy helper: prints status/log lines then delegates JSON commands to the real lib,
-  # or synthesizes migrate/resolve JSON for isolation when --mock-mode is used.
+  $exitZeroPy = Join-Path $tmp 'exit0.py'
+  $exitOnePy = Join-Path $tmp 'exit1.py'
+  Set-Content -LiteralPath $exitZeroPy -Value 'import sys; print("ok-zero"); sys.exit(0)' -Encoding UTF8
+  Set-Content -LiteralPath $exitOnePy -Value 'import sys; print("ok-one"); sys.exit(1)' -Encoding UTF8
+
+  # Noisy helper: status/log lines + JSON. Invoked only as: python mock-nqd-tool.py <cmd> ...
   @'
 import json, sys, subprocess
 from pathlib import Path
@@ -60,14 +75,13 @@ args = sys.argv[1:]
 print("status: mock helper starting", flush=True)
 print("log: multi-line noise\nlog: still noise", flush=True)
 
-# Real V2 CLI is: python nqd_offline_v2_lib.py <cmd> ...
-# Tests pass a placeholder lib path as argv[1]; strip it when present.
 KNOWN = {
     "resolve-remote-inbox",
     "migrate-remote-inbox-config",
     "validate-probe-result",
     "new-probe-id",
 }
+# Real V2 CLI is: python <lib.py> <cmd> ... — if a placeholder lib path is prepended, strip it.
 if args and args[0] not in KNOWN:
     if len(args) >= 2 and args[1] in KNOWN:
         args = args[1:]
@@ -88,7 +102,6 @@ def emit(obj, code=0):
     sys.exit(code)
 
 if cmd == "resolve-remote-inbox":
-    # Parse like: resolve-remote-inbox --current X --ssh-user zns
     current = ""
     user = "zns"
     i = 0
@@ -100,11 +113,11 @@ if cmd == "resolve-remote-inbox":
         i += 1
     root = f"/home/{user}/nqd-deploy"
     target = f"{root}/inbox"
-    migrate = current.strip().rstrip("/") not in {target, f"{root}/inbox"}
-    if current.strip() in ("", "/tmp", "/srv/nuclear-quality-dashboard/deploy-inbox"):
-        migrate = True
+    migrate = True
     if current.strip().rstrip("/") == target:
         migrate = False
+    if current.strip() in ("", "/tmp", "/srv/nuclear-quality-dashboard/deploy-inbox"):
+        migrate = True
     emit({
         "path": target,
         "migrate": migrate,
@@ -115,7 +128,7 @@ if cmd == "resolve-remote-inbox":
     })
 
 if cmd == "migrate-remote-inbox-config":
-    # migrate-remote-inbox-config CONFIG --new-value ... --write --backup ...
+    import re
     cfg = Path(rest[0])
     new_value = "/home/zns/nqd-deploy/inbox"
     backup = None
@@ -137,7 +150,6 @@ if cmd == "migrate-remote-inbox-config":
             backup.write_text(original, encoding="utf-8")
         updated = original
         if "NqdRemotePackageDir" in updated:
-            import re
             updated = re.sub(
                 r"(?m)^(\s*\$NqdRemotePackageDir\s*=\s*)(['\"]).*?\2",
                 r"\1'" + new_value + "'",
@@ -159,7 +171,6 @@ if cmd == "migrate-remote-inbox-config":
     emit({"changed": True, "backup": str(backup) if backup else "", "path": new_value, "deploy_root": "/home/zns/nqd-deploy"})
 
 if cmd == "validate-probe-result":
-    # Prefer real library for schema fidelity when available.
     real = Path(r"__REAL_LIB__")
     if real.is_file():
         print("status: delegating validate to real lib", flush=True)
@@ -171,7 +182,64 @@ print("status: unknown", flush=True)
 sys.exit(2)
 '@ -replace '__REAL_LIB__', ($realLib -replace '\\', '\\') | Set-Content -LiteralPath $mockPy -Encoding UTF8
 
-  # --- Ensure: legacy migrate path ---
+  # --- Exit-code hardening (fresh / zero / nonzero / missing / no reuse / refuse .py FilePath) ---
+  Clear-NqdLastExitCode
+  $missingBefore = Get-NqdLastExitCodeOrMissing
+  Assert-True ($null -eq $missingBefore) 'fresh session has no LASTEXITCODE before first native call'
+
+  $outZero = ''
+  $codeZero = -999
+  $retZero = @(Invoke-NqdNative -FilePath $py -ArgumentList @($exitZeroPy) -FailMessage 'exit0 fail' -StdoutText ([ref]$outZero) -ExitCode ([ref]$codeZero))
+  Assert-Equal 0 $retZero.Count 'exit0 emits no success-stream objects'
+  Assert-Equal 0 $codeZero 'real Python exit 0 recorded'
+  Assert-True ($outZero -match 'ok-zero') 'exit0 stdout captured'
+
+  $nonzeroFailed = $false
+  $outOne = ''
+  $codeOne = -999
+  try {
+    Invoke-NqdNative -FilePath $py -ArgumentList @($exitOnePy) -FailMessage 'exit1 expected' -StdoutText ([ref]$outOne) -ExitCode ([ref]$codeOne)
+  } catch {
+    $nonzeroFailed = $true
+  }
+  Assert-True $nonzeroFailed 'real Python exit nonzero fails'
+  Assert-Equal 1 $codeOne 'real Python exit 1 recorded before fail'
+  Assert-True ($outOne -match 'ok-one') 'exit1 stdout still captured on failure'
+
+  $missingCmdFailed = $false
+  try {
+    Invoke-NqdNative -FilePath 'nqd-definitely-missing-cmd-9f3a2c' -ArgumentList @() -FailMessage 'missing cmd'
+  } catch {
+    $missingCmdFailed = $true
+  }
+  Assert-True $missingCmdFailed 'missing command fails'
+
+  $pyAsExeFailed = $false
+  try {
+    Invoke-NqdNative -FilePath $mockPy -ArgumentList @('resolve-remote-inbox', '--current', '/tmp', '--ssh-user', 'zns') -FailMessage 'py-as-exe'
+  } catch {
+    $pyAsExeFailed = $true
+  }
+  Assert-True $pyAsExeFailed 'refuses launching .py as FilePath'
+
+  # Success then failure then success: exit codes must not bleed across calls.
+  $cA = -999; $tA = ''
+  Invoke-NqdNative -FilePath $py -ArgumentList @($exitZeroPy) -FailMessage 'seq A' -StdoutText ([ref]$tA) -ExitCode ([ref]$cA)
+  Assert-Equal 0 $cA 'sequence A exit 0'
+  $seqBFailed = $false
+  $cB = -999; $tB = ''
+  try {
+    Invoke-NqdNative -FilePath $py -ArgumentList @($exitOnePy) -FailMessage 'seq B' -StdoutText ([ref]$tB) -ExitCode ([ref]$cB)
+  } catch {
+    $seqBFailed = $true
+  }
+  Assert-True $seqBFailed 'sequence B nonzero fails'
+  Assert-Equal 1 $cB 'sequence B exit 1 (not reused 0)'
+  $cC = -999; $tC = ''
+  Invoke-NqdNative -FilePath $py -ArgumentList @($exitZeroPy) -FailMessage 'seq C' -StdoutText ([ref]$tC) -ExitCode ([ref]$cC)
+  Assert-Equal 0 $cC 'sequence C exit 0 (not reused 1)'
+
+  # --- Ensure: legacy migrate path (real interpreter + mock as LibPath) ---
   $cfgLegacy = Join-Path $tmp 'legacy.conf.ps1'
   @(
     "`$NqdWorkRoot = 'D:\NQD-Deploy'"
@@ -182,21 +250,19 @@ sys.exit(2)
 
   $paths1 = Ensure-NqdV2RemoteInboxConfig `
     -ConfigPath $cfgLegacy `
-    -LibPath 'ignored-by-mock.py' `
+    -LibPath $mockPy `
     -SshUser 'zns' `
     -CurrentValue '/tmp' `
-    -PythonExe $mockPy
+    -PythonExe $py
 
   Assert-True ($paths1 -is [pscustomobject]) 'migrate path returns single PSCustomObject'
   Assert-Equal '/home/zns/nqd-deploy/inbox' $paths1.Inbox 'migrate Inbox'
-  Assert-Equal '/home/zns/nqd-deploy' $paths1.DeployRoot 'migrate DeployRoot'
+  Assert-equal '/home/zns/nqd-deploy' $paths1.DeployRoot 'migrate DeployRoot'
   Assert-Equal '/home/zns/nqd-deploy/scripts' $paths1.Scripts 'migrate Scripts'
   Assert-Equal '/home/zns/nqd-deploy/probes' $paths1.Probes 'migrate Probes'
   Assert-True ((Get-Content -LiteralPath $cfgLegacy -Raw) -match "/home/zns/nqd-deploy/inbox") 'legacy config file migrated'
-  $bak = Get-ChildItem -LiteralPath $tmp -Filter 'legacy.conf.ps1.v2-compat-bak-*' -ErrorAction SilentlyContinue
-  Assert-True ($null -ne $bak -and $bak.Count -ge 1) 'legacy config backup created'
-
-  # Assigning the function must not produce an Object[] of mixed log+object.
+  $bak = @(Get-ChildItem -LiteralPath $tmp -Filter 'legacy.conf.ps1.v2-compat-bak-*' -ErrorAction SilentlyContinue)
+  Assert-True ($bak.Count -ge 1) 'legacy config backup created'
   Assert-True (-not ($paths1 -is [System.Array])) 'migrate result is not an Array'
 
   # --- Ensure: already migrated ---
@@ -209,12 +275,12 @@ sys.exit(2)
   $beforeOk = Get-Content -LiteralPath $cfgOk -Raw
   $paths2 = Ensure-NqdV2RemoteInboxConfig `
     -ConfigPath $cfgOk `
-    -LibPath 'ignored-by-mock.py' `
+    -LibPath $mockPy `
     -SshUser 'zns' `
     -CurrentValue '/home/zns/nqd-deploy/inbox' `
-    -PythonExe $mockPy
-  Assert-equal '/home/zns/nqd-deploy/inbox' $paths2.Inbox 'already-migrated Inbox'
-  Assert-equal $beforeOk (Get-Content -LiteralPath $cfgOk -Raw) 'already-migrated config unchanged'
+    -PythonExe $py
+  Assert-Equal '/home/zns/nqd-deploy/inbox' $paths2.Inbox 'already-migrated Inbox'
+  Assert-Equal $beforeOk (Get-Content -LiteralPath $cfgOk -Raw) 'already-migrated config unchanged'
   Assert-True (-not ($paths2 -is [System.Array])) 'already-migrated result is not an Array'
 
   # --- Wheel / package result purity amid host logs ---
@@ -229,10 +295,9 @@ sys.exit(2)
     -PackageName 'nqd-v2-release-x.tgz' `
     -ReleaseName 'nqd-v2-release-x'
   Assert-True ($pkg -is [pscustomobject]) 'package result PSCustomObject'
-  Assert-equal 'D:\NQD-Deploy\packages\nqd-v2-release-x.tgz' $pkg.PackagePath 'package PackagePath'
+  Assert-Equal 'D:\NQD-Deploy\packages\nqd-v2-release-x.tgz' $pkg.PackagePath 'package PackagePath'
   Assert-True (-not ($pkg -is [System.Array])) 'package result is not an Array'
 
-  # Empty wheelhouse must fail/stop
   $emptyFailed = $false
   try {
     [void](Complete-NqdWheelPrepResult -WheelDir 'D:\NQD-Deploy\wheelhouse-linux-cp312' -WheelCount 0)
@@ -262,61 +327,56 @@ sys.exit(2)
   $utf8NoBom = New-Object System.Text.UTF8Encoding $false
   [System.IO.File]::WriteAllText($probeJson, (($probeObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"), $utf8NoBom)
 
-  # Use real Python + real lib for validate (mock would need full schema); still prove Result ref pattern.
-  $py = $null
-  foreach ($c in @('py', 'python', 'python3')) {
-    if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break }
+  $req = Join-Path $tmp 'requirements.txt'
+  Set-Content -LiteralPath $req -Value "fastapi==0.116.1`nuvicorn==0.35.0`n" -Encoding UTF8
+  Write-Host 'fake-ssh: password prompt noise'
+  Write-Host 'fake-ssh: more tty lines'
+  $decisions = Read-NqdProbeDecisionsFromFile `
+    -PythonExe $py `
+    -LibPath $realLib `
+    -LocalResultPath $probeJson `
+    -ProbeId $probeId `
+    -ExpectedPythonPrefix '3.12' `
+    -ConfigPlatform 'manylinux2014_x86_64' `
+    -RequirementsPath $req
+  Assert-True ($decisions -is [pscustomobject] -or $decisions.GetType().Name -match 'PSCustomObject|Hashtable|Dictionary') 'probe decisions object'
+  Assert-Equal $probeId $decisions.probe_id 'probe decisions probe_id'
+  Assert-Equal 'manylinux2014_x86_64' $decisions.pip_platform 'probe decisions pip_platform'
+  Assert-True (-not ($decisions -is [System.Array])) 'probe decisions not Array'
+
+  $refHolder = $null
+  function Invoke-FakeInteractiveProbe {
+    param([Parameter(Mandatory = $true)][ref]$Result)
+    Write-Host 'interactive ssh noise must not be assigned'
+    $Result.Value = $decisions
   }
-  if ($null -eq $py) {
-    Write-Host 'SKIP: no local Python for validate-probe-result path' -ForegroundColor Yellow
-  } else {
-    $req = Join-Path $tmp 'requirements.txt'
-    Set-Content -LiteralPath $req -Value "fastapi==0.116.1`nuvicorn==0.35.0`n" -Encoding UTF8
-    # Simulate interactive noise on host while reading JSON file (must not pollute Result).
-    Write-Host 'fake-ssh: password prompt noise'
-    Write-Host 'fake-ssh: more tty lines'
-    $decisions = Read-NqdProbeDecisionsFromFile `
-      -PythonExe $py `
-      -LibPath $realLib `
-      -LocalResultPath $probeJson `
-      -ProbeId $probeId `
-      -ExpectedPythonPrefix '3.12' `
-      -ConfigPlatform 'manylinux2014_x86_64' `
-      -RequirementsPath $req
-    Assert-True ($decisions -is [pscustomobject] -or $decisions.GetType().Name -match 'PSCustomObject|Hashtable|Dictionary') 'probe decisions object'
-    Assert-equal $probeId $decisions.probe_id 'probe decisions probe_id'
-    Assert-equal 'manylinux2014_x86_64' $decisions.pip_platform 'probe decisions pip_platform'
-    Assert-True (-not ($decisions -is [System.Array])) 'probe decisions not Array'
+  $assigned = @(Invoke-FakeInteractiveProbe -Result ([ref]$refHolder))
+  Assert-Equal 0 $assigned.Count 'interactive probe function success stream empty when using -Result'
+  Assert-equal $probeId $refHolder.probe_id 'ref Result carries probe decisions'
 
-    # Ref-style handoff (same contract as Invoke-RemoteProbe -Result)
-    $refHolder = $null
-    function Invoke-FakeInteractiveProbe {
-      param([Parameter(Mandatory = $true)][ref]$Result)
-      Write-Host 'interactive ssh noise must not be assigned'
-      $Result.Value = $decisions
-    }
-    $assigned = @(Invoke-FakeInteractiveProbe -Result ([ref]$refHolder))
-    Assert-equal 0 $assigned.Count 'interactive probe function success stream empty when using -Result'
-    Assert-equal $probeId $refHolder.probe_id 'ref Result carries probe decisions'
-
-    # Stale probe id must fail
-    $staleFailed = $false
-    try {
-      [void](Read-NqdProbeDecisionsFromFile -PythonExe $py -LibPath $realLib -LocalResultPath $probeJson -ProbeId 'other-id' -ExpectedPythonPrefix '3.12' -ConfigPlatform 'manylinux2014_x86_64')
-    } catch {
-      $staleFailed = $true
-    }
-    Assert-True $staleFailed 'stale probe_id stops'
+  $staleFailed = $false
+  try {
+    [void](Read-NqdProbeDecisionsFromFile -PythonExe $py -LibPath $realLib -LocalResultPath $probeJson -ProbeId 'other-id' -ExpectedPythonPrefix '3.12' -ConfigPlatform 'manylinux2014_x86_64')
+  } catch {
+    $staleFailed = $true
   }
+  Assert-True $staleFailed 'stale probe_id stops'
 
-  # Native capture helper: noisy stdout must stay in ref, not return value
+  # Native capture: mock script is ArgumentList[0], interpreter is FilePath
   $outText = ''
   $exitCode = -1
-  $nativeRet = @(Invoke-NqdNative -FilePath $mockPy -ArgumentList @('resolve-remote-inbox', '--current', '/tmp', '--ssh-user', 'zns') -FailMessage 'native fail' -StdoutText ([ref]$outText) -ExitCode ([ref]$exitCode))
-  Assert-equal 0 $nativeRet.Count 'Invoke-NqdNative emits no success-stream objects'
+  $nativeRet = @(Invoke-NqdNative `
+      -FilePath $py `
+      -ArgumentList @($mockPy, 'resolve-remote-inbox', '--current', '/tmp', '--ssh-user', 'zns') `
+      -FailMessage 'native fail' `
+      -StdoutText ([ref]$outText) `
+      -ExitCode ([ref]$exitCode))
+  Assert-Equal 0 $nativeRet.Count 'Invoke-NqdNative emits no success-stream objects'
   Assert-equal 0 $exitCode 'Invoke-NqdNative exit code saved'
   Assert-True ($outText -match 'status: mock helper starting') 'Invoke-NqdNative captured noisy stdout in ref'
   Assert-True ($outText -match '"path"') 'Invoke-NqdNative captured JSON in stdout text'
+  $parsed = Convert-NqdToolOutputToJsonObject -Text $outText -FailMessage 'noisy json'
+  Assert-equal '/home/zns/nqd-deploy/inbox' $parsed.path 'noisy stdout still yields unique JSON path'
 
 } finally {
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue

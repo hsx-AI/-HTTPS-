@@ -98,6 +98,28 @@ function Convert-NqdToolOutputToJsonObject {
   }
 }
 
+function Clear-NqdLastExitCode {
+  # Drop any prior native exit code so the next & cannot inherit success/failure.
+  # Under StrictMode, never read $LASTEXITCODE unless Get-Variable shows it exists.
+  Remove-Variable -Name LASTEXITCODE -Scope Global -Force -ErrorAction SilentlyContinue
+  Remove-Variable -Name LASTEXITCODE -Scope Script -Force -ErrorAction SilentlyContinue
+  Remove-Variable -Name LASTEXITCODE -Scope Local -Force -ErrorAction SilentlyContinue
+}
+
+function Get-NqdLastExitCodeOrMissing {
+  # StrictMode-safe: never dereference bare $LASTEXITCODE when unset.
+  foreach ($scope in @('Global', 'Script', 'Local')) {
+    $var = Get-Variable -Name LASTEXITCODE -Scope $scope -ErrorAction SilentlyContinue
+    if ($null -ne $var) {
+      return $var.Value
+    }
+  }
+  if (Test-Path -Path 'Variable:LASTEXITCODE') {
+    return (Get-Item -LiteralPath 'Variable:LASTEXITCODE').Value
+  }
+  return $null
+}
+
 function Invoke-NqdNative {
   <#
   .SYNOPSIS
@@ -114,12 +136,45 @@ function Invoke-NqdNative {
     [ref]$ExitCode
   )
 
-  $captured = & $FilePath @ArgumentList
-  $code = $LASTEXITCODE
-  if ($null -eq $code) { $code = 0 }
+  if ([string]::IsNullOrWhiteSpace($FilePath)) {
+    Fail-Nqd "$FailMessage：可执行程序路径为空"
+  }
+  # Never treat a .py script as the native executable (Windows file association does not
+  # reliably set LASTEXITCODE; callers must pass py/python/python3 as FilePath).
+  if ($FilePath -match '(?i)\.py$') {
+    Fail-Nqd "$FailMessage：拒绝将 .py 文件直接作为可执行程序启动；请使用 py/python/python3，并把脚本放在 ArgumentList 首项"
+  }
+
+  $cmdInfo = Get-Command -Name $FilePath -ErrorAction SilentlyContinue
+  $pathExists = $false
+  if (Test-Path -LiteralPath $FilePath) {
+    $pathExists = $true
+  }
+  if ($null -eq $cmdInfo -and -not $pathExists) {
+    Fail-Nqd "$FailMessage：命令不存在或无法启动：$FilePath"
+  }
+
+  Clear-NqdLastExitCode
+  $captured = $null
+  try {
+    $captured = & $FilePath @ArgumentList
+  } catch {
+    Fail-Nqd "$FailMessage：命令无法启动（$FilePath）：$($_.Exception.Message)"
+  }
+
+  $rawCode = Get-NqdLastExitCodeOrMissing
+  if ($null -eq $rawCode) {
+    Fail-Nqd "$FailMessage：本次调用未产生退出码（拒绝沿用旧值或默认按 0 成功）；请确认 FilePath 为真实本地可执行程序而非脚本文件关联"
+  }
+  try {
+    $code = [int]$rawCode
+  } catch {
+    Fail-Nqd "$FailMessage：退出码无法解析为整数：$rawCode"
+  }
+
   $text = Convert-NqdNativeOutputToText $captured
   if ($StdoutText) { $StdoutText.Value = $text }
-  if ($ExitCode) { $ExitCode.Value = [int]$code }
+  if ($ExitCode) { $ExitCode.Value = $code }
   if ($EchoStdoutToHost -and -not [string]::IsNullOrWhiteSpace($text)) {
     Write-Host $text
   }
