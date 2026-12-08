@@ -341,6 +341,9 @@ sys.exit(2)
   Assert-True ($orchText -match 'Set-NqdWheelPrepResultFromWsl') 'Prepare-WheelsInWsl uses Set-NqdWheelPrepResultFromWsl'
   Assert-True ($orchText -match '-Result \(\[ref\]\$wheelDir\)') 'main calls Prepare-WheelsInWsl with -Result'
   Assert-True ($orchText -notmatch '\$wheelDir\s*=\s*Prepare-WheelsInWsl') 'main does not assign Prepare-WheelsInWsl'
+  Assert-True ($orchText -match 'wheel-release') 'uses per-release wheel staging directory'
+  Assert-True ($orchText -match '--wheel-cache') 'passes persistent wheel cache'
+  Assert-True ($orchText -match '-WheelDir \$wheelStageWin') 'Result path is staging not full cache'
 
   # --- Probe decisions from file (no SSH capture) ---
   $probeId = 'nqd-probe-ps-test-001'

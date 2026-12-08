@@ -281,7 +281,10 @@ function Prepare-WheelsInWsl {
   $workRootFull = Assert-NqdManagedPath -PathValue $WorkRoot -ManagedRoot $WorkRoot -Action '使用工作区'
   $reqWin = Join-Path $Repo 'dashboard_api\requirements.txt'
   if (-not (Test-Path -LiteralPath $reqWin)) { Fail '缺少 dashboard_api/requirements.txt' }
-  $wheelWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wheelhouse-linux-cp312') -ManagedRoot $workRootFull -Action '准备 wheel 缓存'
+  # Persistent cache (never wiped by WSL prep) vs per-release staging (selected wheels only).
+  $wheelCacheWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wheelhouse-linux-cp312') -ManagedRoot $workRootFull -Action '使用持久 wheel 缓存'
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  $wheelStageWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull ("wheel-release\nqd-wheels-{0}" -f $stamp)) -ManagedRoot $workRootFull -Action '准备本次发布 wheel 目录'
   $reportWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'logs\deps-report.json') -ManagedRoot $workRootFull -Action '写依赖报告'
   $uvCacheWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'uv-cache') -ManagedRoot $workRootFull -Action '准备 uv 缓存'
   $scriptSrc = Join-Path $Repo 'deploy\nqd-wsl-prepare-wheels-v2.sh'
@@ -290,6 +293,7 @@ function Prepare-WheelsInWsl {
   $runDir = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wsl-run') -ManagedRoot $workRootFull -Action '准备 WSL 运行副本'
   New-Item -ItemType Directory -Force -Path $runDir | Out-Null
   New-Item -ItemType Directory -Force -Path $uvCacheWin | Out-Null
+  New-Item -ItemType Directory -Force -Path $wheelCacheWin | Out-Null
   $scriptWin = Join-Path $runDir 'nqd-wsl-prepare-wheels-v2.sh'
   $libPath = Join-Path $Repo 'deploy\nqd_offline_v2_lib.py'
   $wrote = $false
@@ -331,7 +335,8 @@ function Prepare-WheelsInWsl {
   }
 
   $req = Convert-ToWslPath $reqWin
-  $wheel = Convert-ToWslPath $wheelWin
+  $wheelStage = Convert-ToWslPath $wheelStageWin
+  $wheelCache = Convert-ToWslPath $wheelCacheWin
   $report = Convert-ToWslPath $reportWin
   $script = Convert-ToWslPath $scriptWin
   $managed = Convert-ToWslPath $workRootFull
@@ -340,11 +345,25 @@ function Prepare-WheelsInWsl {
     $WslVenv = Convert-ToWslPath (Join-Path $workRootFull 'wsl-python312\nqd-wheel-venv')
   }
 
-  Write-Step "WSL($Distro) 使用独立 Python $PythonVersion 解析/下载 Linux 轮子（--exec，不改仓库源码）"
+  $pipTimeout = '60'
+  $pipRetries = '2'
+  $pipIndex = 'https://pypi.org/simple'
+  if (Get-Variable -Name NqdPipTimeout -ErrorAction SilentlyContinue) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$NqdPipTimeout)) { $pipTimeout = [string]$NqdPipTimeout }
+  }
+  if (Get-Variable -Name NqdPipRetries -ErrorAction SilentlyContinue) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$NqdPipRetries)) { $pipRetries = [string]$NqdPipRetries }
+  }
+  if (Get-Variable -Name NqdPipIndexUrl -ErrorAction SilentlyContinue) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$NqdPipIndexUrl)) { $pipIndex = [string]$NqdPipIndexUrl }
+  }
+
+  Write-Step "WSL($Distro) 准备 Linux 轮子：持久缓存=$wheelCacheWin ；本次发布目录=$wheelStageWin"
   $wslArgs = @(
     '/bin/bash', $script,
     '--requirements', $req,
-    '--wheel-dir', $wheel,
+    '--wheel-dir', $wheelStage,
+    '--wheel-cache', $wheelCache,
     '--report', $report,
     '--python', $WslPython,
     '--venv', $WslVenv,
@@ -352,7 +371,10 @@ function Prepare-WheelsInWsl {
     '--uv-cache', $uvCache,
     '--platform', $Platform,
     '--abi', $Abi,
-    '--python-version', $PythonVersion
+    '--python-version', $PythonVersion,
+    '--pip-timeout', $pipTimeout,
+    '--pip-retries', $pipRetries,
+    '--pip-index-url', $pipIndex
   )
   if (-not [string]::IsNullOrWhiteSpace($UvBin)) {
     $wslArgs += @('--uv', $UvBin)
@@ -365,14 +387,14 @@ function Prepare-WheelsInWsl {
     Write-NqdCapturedLog $wslOut
     Fail 'WSL 轮子准备失败：未产生退出码'
   }
-  $wheels = @(Get-ChildItem -LiteralPath $wheelWin -File -Filter '*.whl' -ErrorAction SilentlyContinue)
+  $wheels = @(Get-ChildItem -LiteralPath $wheelStageWin -File -Filter '*.whl' -ErrorAction SilentlyContinue)
   Set-NqdWheelPrepResultFromWsl `
     -WslStdout $wslOut `
     -WslExitCode ([int]$wslExit) `
-    -WheelDir $wheelWin `
+    -WheelDir $wheelStageWin `
     -WheelCount $wheels.Count `
     -Result $Result
-  # No success-stream return.
+  # No success-stream return. Packaging must use the staging path, not the full persistent cache.
 }
 
 function New-ReleasePackageV2 {

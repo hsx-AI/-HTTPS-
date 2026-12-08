@@ -79,7 +79,7 @@ $WorkRoot = Assert-NqdWorkRoot $WorkRoot
 
 Step "创建核电工作区 $WorkRoot"
 New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
-foreach ($sub in @('scripts', 'packages', 'logs', 'wheelhouse-linux-cp312', 'wsl-python312', 'wsl-run')) {
+foreach ($sub in @('scripts', 'packages', 'logs', 'wheelhouse-linux-cp312', 'wheel-release', 'uv-cache', 'wsl-python312', 'wsl-run')) {
   New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot $sub) | Out-Null
 }
 

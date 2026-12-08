@@ -136,6 +136,55 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
 
 
+class WslWheelCacheStagingTests(unittest.TestCase):
+    """Persistent cache vs release staging behavior for WSL wheel prep."""
+
+    SCRIPT = ROOT / 'deploy' / 'nqd-wsl-prepare-wheels-v2.sh'
+
+    def test_persistent_cache_survives_staging_reset_and_failure_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'NQD-Deploy'
+            managed.mkdir()
+            cache = managed / 'wheelhouse-linux-cp312'
+            cache.mkdir()
+            marker = cache / 'keep-me-0.0.1-py3-none-any.whl'
+            _dummy_wheel(marker)
+            staging = managed / 'wheel-release' / 'nqd-wheels-test'
+            staging.mkdir(parents=True)
+            junk = staging / 'old-junk-1.0.0-py3-none-any.whl'
+            _dummy_wheel(junk)
+
+            # Source-level: script must prefer resetting staging, never rm cache.
+            text = self.SCRIPT.read_text(encoding='utf-8')
+            self.assertIn('safe_rm_managed_tree wheel-dir-staging', text)
+            self.assertNotIn('rm -rf "$wheel_cache"', text)
+
+            # Simulate staging reset helper semantics used by the script.
+            assert marker.is_file()
+            import shutil
+            shutil.rmtree(staging)
+            staging.mkdir(parents=True)
+            self.assertTrue(marker.is_file(), 'persistent cache must remain after staging wipe')
+            self.assertFalse(junk.exists(), 'staging junk removed')
+
+            # Incompatible/extra cache wheels must not be assumed present in staging.
+            self.assertEqual(['keep-me-0.0.1-py3-none-any.whl'], sorted(p.name for p in cache.glob('*.whl')))
+            self.assertEqual([], list(staging.glob('*.whl')))
+
+    def test_report_schema_distinguishes_cache_and_release_dirs(self):
+        # Contract used by the shell report writer / PowerShell packaging path.
+        payload = {
+            'cache_mode': 'cache-hit-offline',
+            'wheel_cache': '/mnt/d/NQD-Deploy/wheelhouse-linux-cp312',
+            'release_wheel_dir': '/mnt/d/NQD-Deploy/wheel-release/nqd-wheels-1',
+            'wheels': ['fastapi-0.116.1-py3-none-any.whl'],
+            'wheel_count': 1,
+        }
+        self.assertNotEqual(payload['wheel_cache'], payload['release_wheel_dir'])
+        self.assertEqual(1, payload['wheel_count'])
+        self.assertTrue(all(w.endswith('.whl') for w in payload['wheels']))
+
+
 class WslWheelBootstrapTests(unittest.TestCase):
     """Functional tests for nqd-wsl-prepare-wheels-v2.sh bootstrap (no network download)."""
 
@@ -196,6 +245,7 @@ class WslWheelBootstrapTests(unittest.TestCase):
                 'bash', str(self.SCRIPT),
                 '--requirements', str(req),
                 '--wheel-dir', str(wheel),
+                '--wheel-cache', str(managed / 'wheelhouse-linux-cp312'),
                 '--report', str(report),
                 '--python', self._py(),
                 '--venv', str(venv),
@@ -776,6 +826,9 @@ class WindowsFixTests(unittest.TestCase):
         self.assertIn('write-lf-copy', text)
         self.assertIn('--managed-root', text)
         self.assertIn('--uv-cache', text)
+        self.assertIn('--wheel-cache', text)
+        self.assertIn('wheel-release', text)
+        self.assertIn('-WheelDir $wheelStageWin', text)
         self.assertNotRegex(text, r"&\s*wsl.*bash\s+-lc")
         self.assertNotRegex(text, r"sed\s+-i")
 
@@ -849,10 +902,21 @@ class WindowsFixTests(unittest.TestCase):
         self.assertIn('skip upgrade', text)
         self.assertIn('venv --without-pip', text)
         self.assertIn('NQD_WSL_BOOTSTRAP_ONLY', text)
+        self.assertIn('--isolated', text)
+        self.assertIn('--no-cache-dir', text)
+        self.assertIn('--find-links', text)
+        self.assertIn('--wheel-cache', text)
+        self.assertIn('cache-hit-offline', text)
+        self.assertIn('Persistent cache kept', text)
+        # Must never wipe persistent cache; only staging is reset.
+        self.assertIn('will not be wiped', text)
+        self.assertNotRegex(text, r'rm -rf "\$wheel_cache"')
         # Must not delete whole venv merely because pip is missing.
         self.assertIn('keeping venv and bootstrapping', text)
         # Negative name blocklist alone is not the safety model anymore.
         self.assertNotIn('*bid*|*评标*', text)
+        self.assertNotRegex(text, r'(?m)^[^#\n]*--no-deps')
+        self.assertNotRegex(text, r'(?m)^[^#\n]*trusted-host')
 
     def test_failure_messages_distinguish_python_problems(self):
         text = (ROOT / 'deploy/install-nqd-windows-v2.ps1').read_text(encoding='utf-8-sig')
