@@ -22,6 +22,10 @@ $NqdPipAbi = 'cp312'
 $NqdWslDistro = 'Ubuntu-24.04'
 $NqdWslPython = '/usr/bin/python3.12'
 $NqdWslVenvDir = '/mnt/d/NQD-Deploy/wsl-python312/nqd-wheel-venv'
+# Optional: path to an existing uv binary inside WSL (default: ~/.local/bin/uv etc.).
+# Used only to bootstrap pip/setuptools/wheel into the nuclear venv when missing.
+# Cache is always under the nuclear work root: D:\NQD-Deploy\uv-cache -> /mnt/d/NQD-Deploy/uv-cache.
+# $NqdWslUvBin = '/home/zhuziqing/.local/bin/uv'
 
 # Remote host. Interactive SSH/sudo passwords by default; never embed secrets here.
 $NqdSshHost = '10.32.116.87'

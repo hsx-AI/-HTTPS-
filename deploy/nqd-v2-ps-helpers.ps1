@@ -330,6 +330,51 @@ function Complete-NqdWheelPrepResult {
   return $WheelDir
 }
 
+function Write-NqdCapturedLog {
+  <#
+  .SYNOPSIS
+    Echo captured native/WSL stdout to the host without placing it on the success stream.
+  #>
+  param([AllowNull()]$Output)
+  $text = Convert-NqdNativeOutputToText $Output
+  if (-not [string]::IsNullOrWhiteSpace($text)) {
+    Write-Host $text
+  }
+}
+
+function Set-NqdWheelPrepResultFromWsl {
+  <#
+  .SYNOPSIS
+    Apply WSL wheel-prep exit/log/wheel-count into -Result without polluting caller assignment.
+  .DESCRIPTION
+    Callers must capture WSL stdout into a variable (never leave & wsl.exe unassigned inside an
+    assigned function). This helper Write-Hosts the log, fails with the original log on nonzero
+    exit, and stores the unique wheel directory on -Result.
+  #>
+  param(
+    [Parameter(Mandatory = $true)][AllowNull()]$WslStdout,
+    [Parameter(Mandatory = $true)][int]$WslExitCode,
+    [Parameter(Mandatory = $true)][string]$WheelDir,
+    [Parameter(Mandatory = $true)][int]$WheelCount,
+    [Parameter(Mandatory = $true)][ref]$Result
+  )
+
+  Write-NqdCapturedLog $WslStdout
+  if ($WslExitCode -ne 0) {
+    $detail = Convert-NqdNativeOutputToText $WslStdout
+    if ([string]::IsNullOrWhiteSpace($detail)) {
+      Fail-Nqd "WSL 轮子准备失败（exit=$WslExitCode）。无捕获到 stdout；请查看上方 stderr/控制台原始错误。已停止。"
+    }
+    Fail-Nqd "WSL 轮子准备失败（exit=$WslExitCode）。原始输出：`n$detail"
+  }
+  if ($WheelCount -lt 1) {
+    Fail-Nqd 'wheelhouse 为空'
+  }
+  Write-Host "已准备 $WheelCount 个 Linux wheel"
+  $Result.Value = $WheelDir
+  # No success-stream return — callers use -Result and must not assign this function.
+}
+
 function New-NqdReleasePackageResult {
   param(
     [Parameter(Mandatory = $true)][string]$StageDir,

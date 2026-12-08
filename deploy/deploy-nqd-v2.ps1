@@ -273,7 +273,9 @@ function Prepare-WheelsInWsl {
     [string]$WslVenv,
     [string]$Platform,
     [string]$Abi,
-    [string]$PythonVersion
+    [string]$PythonVersion,
+    [string]$UvBin = '',
+    [Parameter(Mandatory = $true)][ref]$Result
   )
 
   $workRootFull = Assert-NqdManagedPath -PathValue $WorkRoot -ManagedRoot $WorkRoot -Action '使用工作区'
@@ -281,11 +283,13 @@ function Prepare-WheelsInWsl {
   if (-not (Test-Path -LiteralPath $reqWin)) { Fail '缺少 dashboard_api/requirements.txt' }
   $wheelWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wheelhouse-linux-cp312') -ManagedRoot $workRootFull -Action '准备 wheel 缓存'
   $reportWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'logs\deps-report.json') -ManagedRoot $workRootFull -Action '写依赖报告'
+  $uvCacheWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'uv-cache') -ManagedRoot $workRootFull -Action '准备 uv 缓存'
   $scriptSrc = Join-Path $Repo 'deploy\nqd-wsl-prepare-wheels-v2.sh'
   if (-not (Test-Path -LiteralPath $scriptSrc)) { Fail '缺少 deploy/nqd-wsl-prepare-wheels-v2.sh' }
 
   $runDir = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wsl-run') -ManagedRoot $workRootFull -Action '准备 WSL 运行副本'
   New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $uvCacheWin | Out-Null
   $scriptWin = Join-Path $runDir 'nqd-wsl-prepare-wheels-v2.sh'
   $libPath = Join-Path $Repo 'deploy\nqd_offline_v2_lib.py'
   $wrote = $false
@@ -318,8 +322,10 @@ function Prepare-WheelsInWsl {
   }
 
   function Convert-ToWslPath([string]$WinPath) {
+    # Assign so wslpath stdout cannot leak into Prepare-WheelsInWsl success stream.
     $out = & wsl.exe -d $Distro --exec wslpath -a "$WinPath"
     $wslPathExit = $LASTEXITCODE
+    if ($null -eq $wslPathExit) { Fail "wslpath 失败：$WinPath（未产生退出码）" }
     if ($wslPathExit -ne 0) { Fail "wslpath 失败：$WinPath（exit=$wslPathExit）" }
     return (Convert-NqdNativeOutputToText $out)
   }
@@ -329,25 +335,44 @@ function Prepare-WheelsInWsl {
   $report = Convert-ToWslPath $reportWin
   $script = Convert-ToWslPath $scriptWin
   $managed = Convert-ToWslPath $workRootFull
+  $uvCache = Convert-ToWslPath $uvCacheWin
   if ([string]::IsNullOrWhiteSpace($WslVenv)) {
     $WslVenv = Convert-ToWslPath (Join-Path $workRootFull 'wsl-python312\nqd-wheel-venv')
   }
 
   Write-Step "WSL($Distro) 使用独立 Python $PythonVersion 解析/下载 Linux 轮子（--exec，不改仓库源码）"
-  & wsl.exe -d $Distro --exec /bin/bash $script `
-    --requirements $req `
-    --wheel-dir $wheel `
-    --report $report `
-    --python $WslPython `
-    --venv $WslVenv `
-    --managed-root $managed `
-    --platform $Platform `
-    --abi $Abi `
-    --python-version $PythonVersion
+  $wslArgs = @(
+    '/bin/bash', $script,
+    '--requirements', $req,
+    '--wheel-dir', $wheel,
+    '--report', $report,
+    '--python', $WslPython,
+    '--venv', $WslVenv,
+    '--managed-root', $managed,
+    '--uv-cache', $uvCache,
+    '--platform', $Platform,
+    '--abi', $Abi,
+    '--python-version', $PythonVersion
+  )
+  if (-not [string]::IsNullOrWhiteSpace($UvBin)) {
+    $wslArgs += @('--uv', $UvBin)
+  }
+  # Capture stdout so multi-line WSL logs never become $wheelDir when callers assign wrongly.
+  # stderr remains on the console for live progress / raw errors.
+  $wslOut = & wsl.exe -d $Distro --exec @wslArgs
   $wslExit = $LASTEXITCODE
-  if ($wslExit -ne 0) { Fail "WSL 轮子准备失败（exit=$wslExit；可能缺 manylinux 轮子或需要源码/系统库）。已停止。" }
+  if ($null -eq $wslExit) {
+    Write-NqdCapturedLog $wslOut
+    Fail 'WSL 轮子准备失败：未产生退出码'
+  }
   $wheels = @(Get-ChildItem -LiteralPath $wheelWin -File -Filter '*.whl' -ErrorAction SilentlyContinue)
-  return (Complete-NqdWheelPrepResult -WheelDir $wheelWin -WheelCount $wheels.Count)
+  Set-NqdWheelPrepResultFromWsl `
+    -WslStdout $wslOut `
+    -WslExitCode ([int]$wslExit) `
+    -WheelDir $wheelWin `
+    -WheelCount $wheels.Count `
+    -Result $Result
+  # No success-stream return.
 }
 
 function New-ReleasePackageV2 {
@@ -655,8 +680,24 @@ if (-not $PackageOnly) {
 }
 
 Build-FrontendV2 -Repo $RepoPath
-$wheelDir = Prepare-WheelsInWsl -Repo $RepoPath -WorkRoot $NqdWorkRoot -Distro $NqdWslDistro -WslPython $NqdWslPython -WslVenv $NqdWslVenvDir -Platform $NqdPipPlatform -Abi $NqdPipAbi -PythonVersion $NqdPythonVersion
-if ([string]::IsNullOrWhiteSpace([string]$wheelDir)) { Fail 'Prepare-WheelsInWsl 未返回唯一 wheel 路径' }
+$wheelDir = $null
+$uvBin = ''
+if (Get-Variable -Name NqdWslUvBin -ErrorAction SilentlyContinue) {
+  $uvBin = [string]$NqdWslUvBin
+}
+# Do NOT assign Prepare-WheelsInWsl — WSL logs must not mix into the wheel path.
+Prepare-WheelsInWsl `
+  -Repo $RepoPath `
+  -WorkRoot $NqdWorkRoot `
+  -Distro $NqdWslDistro `
+  -WslPython $NqdWslPython `
+  -WslVenv $NqdWslVenvDir `
+  -Platform $NqdPipPlatform `
+  -Abi $NqdPipAbi `
+  -PythonVersion $NqdPythonVersion `
+  -UvBin $uvBin `
+  -Result ([ref]$wheelDir)
+if ([string]::IsNullOrWhiteSpace([string]$wheelDir)) { Fail 'Prepare-WheelsInWsl 未通过 -Result 返回唯一 wheel 路径' }
 $depsReport = Join-Path $NqdWorkRoot 'logs\deps-report.json'
 $built = New-ReleasePackageV2 -Repo $RepoPath -OutRoot $packagesRoot -FullSha $FullSha -ShortSha $ShortSha -PythonVersion $NqdPythonVersion -Platform $NqdPipPlatform -WheelDir $wheelDir -DepsReport $depsReport -ProbeDecisions $script:NqdProbeSummary
 if ($null -eq $built -or [string]::IsNullOrWhiteSpace([string]$built.PackagePath)) {

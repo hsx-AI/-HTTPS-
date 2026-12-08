@@ -289,13 +289,41 @@ sys.exit(2)
   Assert-equal 'D:\NQD-Deploy\wheelhouse-linux-cp312' $wheel 'wheel path unique string'
   Assert-True ($wheel -is [string]) 'wheel path is string'
 
+  # Prepare-WheelsInWsl call-boundary: multi-line WSL log must not mix into path Result.
+  $expectedWheel = 'D:\NQD-Deploy\wheelhouse-linux-cp312'
+  $noisyLog = @(
+    'Creating nuclear WSL venv at /mnt/d/NQD-Deploy/wsl-python312/nqd-wheel-venv'
+    'Bootstrapping pip/setuptools/wheel via existing uv'
+    'WSL wheel prep OK: 3 wheels -> /mnt/d/NQD-Deploy/wheelhouse-linux-cp312'
+  )
+  $wheelFromWsl = $null
+  $assignedWsl = @(Set-NqdWheelPrepResultFromWsl `
+      -WslStdout $noisyLog `
+      -WslExitCode 0 `
+      -WheelDir $expectedWheel `
+      -WheelCount 3 `
+      -Result ([ref]$wheelFromWsl))
+  Assert-equal 0 $assignedWsl.Count 'Set-NqdWheelPrepResultFromWsl success stream empty'
+  Assert-equal $expectedWheel $wheelFromWsl 'WSL Result is unique wheel path string'
+  Assert-True ($wheelFromWsl -is [string]) 'WSL Result type string'
+
+  $wslFail = $false
+  $failHolder = 'should-not-keep'
+  try {
+    Set-NqdWheelPrepResultFromWsl -WslStdout @('pip download failed (rc=1)', 'No matching distribution') -WslExitCode 1 -WheelDir $expectedWheel -WheelCount 0 -Result ([ref]$failHolder)
+  } catch {
+    $wslFail = $true
+    Assert-True ("$($_.Exception.Message)" -match 'pip download failed') 'WSL failure keeps original error text'
+  }
+  Assert-True $wslFail 'nonzero WSL exit stops'
+
   $pkg = New-NqdReleasePackageResult `
     -StageDir 'D:\NQD-Deploy\packages\nqd-v2-release-x' `
     -PackagePath 'D:\NQD-Deploy\packages\nqd-v2-release-x.tgz' `
     -PackageName 'nqd-v2-release-x.tgz' `
     -ReleaseName 'nqd-v2-release-x'
   Assert-True ($pkg -is [pscustomobject]) 'package result PSCustomObject'
-  Assert-Equal 'D:\NQD-Deploy\packages\nqd-v2-release-x.tgz' $pkg.PackagePath 'package PackagePath'
+  Assert-equal 'D:\NQD-Deploy\packages\nqd-v2-release-x.tgz' $pkg.PackagePath 'package PackagePath'
   Assert-True (-not ($pkg -is [System.Array])) 'package result is not an Array'
 
   $emptyFailed = $false
@@ -305,6 +333,14 @@ sys.exit(2)
     $emptyFailed = $true
   }
   Assert-True $emptyFailed 'empty wheelhouse stops'
+
+  # Source contract: Prepare-WheelsInWsl must capture wsl stdout and use -Result (not assign).
+  $orch = Join-Path $repoRoot 'deploy\deploy-nqd-v2.ps1'
+  $orchText = Get-Content -LiteralPath $orch -Raw -Encoding UTF8
+  Assert-True ($orchText -match '\$wslOut\s*=\s*&\s*wsl\.exe') 'Prepare-WheelsInWsl captures wsl stdout'
+  Assert-True ($orchText -match 'Set-NqdWheelPrepResultFromWsl') 'Prepare-WheelsInWsl uses Set-NqdWheelPrepResultFromWsl'
+  Assert-True ($orchText -match '-Result \(\[ref\]\$wheelDir\)') 'main calls Prepare-WheelsInWsl with -Result'
+  Assert-True ($orchText -notmatch '\$wheelDir\s*=\s*Prepare-WheelsInWsl') 'main does not assign Prepare-WheelsInWsl'
 
   # --- Probe decisions from file (no SSH capture) ---
   $probeId = 'nqd-probe-ps-test-001'

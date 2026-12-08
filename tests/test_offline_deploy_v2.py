@@ -136,6 +136,185 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
 
 
+class WslWheelBootstrapTests(unittest.TestCase):
+    """Functional tests for nqd-wsl-prepare-wheels-v2.sh bootstrap (no network download)."""
+
+    SCRIPT = ROOT / 'deploy' / 'nqd-wsl-prepare-wheels-v2.sh'
+
+    def _py(self) -> str:
+        return sys.executable
+
+    def _write_mock_uv(self, path: Path, marker: Path) -> None:
+        # Offline mock of the field-proven:
+        #   uv --no-config --cache-dir <nuclear>/uv-cache pip install --python <venv>/bin/python pip setuptools wheel
+        path.write_text(
+            '\n'.join([
+                '#!/usr/bin/env bash',
+                'set -Eeuo pipefail',
+                f'echo mock-uv-called >> "{marker}"',
+                'py=""',
+                'cache=""',
+                'args=("$@")',
+                'i=0',
+                'while [[ $i -lt ${#args[@]} ]]; do',
+                '  if [[ ${args[$i]} == --cache-dir ]]; then cache=${args[$((i+1))]}; i=$((i+2)); continue; fi',
+                '  if [[ ${args[$i]} == --python ]]; then py=${args[$((i+1))]}; i=$((i+2)); continue; fi',
+                '  i=$((i+1))',
+                'done',
+                '[[ -n $py && -x $py ]] || { echo "mock uv: missing --python" >&2; exit 2; }',
+                '[[ -n $cache ]] || { echo "mock uv: missing --cache-dir" >&2; exit 2; }',
+                'mkdir -p "$cache"',
+                'echo "cache-ok" > "$cache/mock-uv-cache-used"',
+                # Bootstrap pip offline via ensurepip; stub setuptools/wheel for import checks (no network).
+                '"$py" -m ensurepip --default-pip',
+                '"$py" - <<\'PY\'',
+                'import pathlib, site, sys',
+                'for d in list(site.getsitepackages()) + [str(pathlib.Path(sys.prefix) / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages")]:',
+                '    p = pathlib.Path(d)',
+                '    p.mkdir(parents=True, exist_ok=True)',
+                '    for name in ("setuptools", "wheel"):',
+                '        pkg = p / name',
+                '        pkg.mkdir(parents=True, exist_ok=True)',
+                '        init = pkg / "__init__.py"',
+                '        if not init.exists():',
+                '            init.write_text("# stub for offline test\\n", encoding="utf-8")',
+                'import pip  # noqa: F401',
+                'print("mock-uv tooling ready")',
+                'PY',
+                'exit 0',
+                '',
+            ]),
+            encoding='utf-8',
+        )
+        path.chmod(0o755)
+
+    def _run_bootstrap(self, *, managed: Path, venv: Path, uv: Path, req: Path, wheel: Path, report: Path) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env['NQD_WSL_BOOTSTRAP_ONLY'] = '1'
+        return subprocess.run(
+            [
+                'bash', str(self.SCRIPT),
+                '--requirements', str(req),
+                '--wheel-dir', str(wheel),
+                '--report', str(report),
+                '--python', self._py(),
+                '--venv', str(venv),
+                '--managed-root', str(managed),
+                '--uv', str(uv),
+                '--uv-cache', str(managed / 'uv-cache'),
+                '--python-version', f'{sys.version_info[0]}.{sys.version_info[1]}',
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            env=env,
+        )
+
+    def test_python_without_pip_bootstraps_via_uv_keeps_venv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'NQD-Deploy'
+            managed.mkdir()
+            venv = managed / 'wsl-python312' / 'nqd-wheel-venv'
+            wheel = managed / 'wheelhouse-linux-cp312'
+            report = managed / 'logs' / 'deps-report.json'
+            req = managed / 'requirements.txt'
+            req.write_text('fastapi==0.116.1\n', encoding='utf-8')
+            marker = managed / 'uv-called.txt'
+            uv = managed / 'mock-uv'
+            self._write_mock_uv(uv, marker)
+
+            # Create venv without pip (field failure mode).
+            subprocess.run(
+                [self._py(), '-m', 'venv', '--without-pip', str(venv)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue((venv / 'bin' / 'python').exists() or (venv / 'Scripts' / 'python.exe').exists())
+            # On macOS venv layout uses bin/python.
+            vpy = venv / 'bin' / 'python'
+            if not vpy.exists():
+                self.skipTest('venv --without-pip did not create bin/python on this platform')
+            pip_probe = subprocess.run([str(vpy), '-m', 'pip', '--version'], capture_output=True)
+            self.assertNotEqual(0, pip_probe.returncode)
+
+            before_py = vpy.resolve()
+            proc = self._run_bootstrap(
+                managed=managed, venv=venv, uv=uv, req=req, wheel=wheel, report=report,
+            )
+            self.assertEqual(0, proc.returncode, proc.stdout + '\n' + proc.stderr)
+            self.assertTrue(marker.is_file(), 'uv should be invoked when pip missing')
+            self.assertTrue((managed / 'uv-cache' / 'mock-uv-cache-used').is_file())
+            self.assertEqual(0, subprocess.run([str(vpy), '-m', 'pip', '--version'], capture_output=True).returncode)
+            self.assertEqual(before_py, vpy.resolve(), 'venv python path must be preserved (not deleted)')
+            self.assertIn('bootstrap OK', proc.stdout + proc.stderr)
+
+    def test_complete_env_skips_uv_bootstrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'NQD-Deploy'
+            managed.mkdir()
+            venv = managed / 'wsl-python312' / 'nqd-wheel-venv'
+            wheel = managed / 'wheelhouse-linux-cp312'
+            report = managed / 'logs' / 'deps-report.json'
+            req = managed / 'requirements.txt'
+            req.write_text('fastapi==0.116.1\n', encoding='utf-8')
+            marker = managed / 'uv-called.txt'
+            uv = managed / 'mock-uv'
+            self._write_mock_uv(uv, marker)
+
+            subprocess.run([self._py(), '-m', 'venv', str(venv)], check=True, capture_output=True)
+            vpy = venv / 'bin' / 'python'
+            if not vpy.exists():
+                self.skipTest('venv did not create bin/python')
+            # Ensure pip/setuptools/wheel importable without invoking mock uv (offline stubs OK).
+            if subprocess.run([str(vpy), '-c', 'import pip,setuptools,wheel'], capture_output=True).returncode != 0:
+                subprocess.run([str(vpy), '-m', 'ensurepip', '--default-pip'], check=False, capture_output=True)
+                stub = subprocess.run(
+                    [str(vpy), '-c',
+                     'import pathlib,site,sys\n'
+                     'dirs=list(site.getsitepackages())\n'
+                     'dirs.append(str(pathlib.Path(sys.prefix)/"lib"/f"python{sys.version_info[0]}.{sys.version_info[1]}"/"site-packages"))\n'
+                     'for d in dirs:\n'
+                     ' p=pathlib.Path(d); p.mkdir(parents=True, exist_ok=True)\n'
+                     ' for n in ("setuptools","wheel"):\n'
+                     '  t=p/n; t.mkdir(parents=True, exist_ok=True)\n'
+                     '  i=t/"__init__.py"\n'
+                     '  i.write_text("#stub\\n", encoding="utf-8") if not i.exists() else None\n'
+                     'import pip,setuptools,wheel\n'],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(0, stub.returncode, stub.stderr)
+
+            proc = self._run_bootstrap(
+                managed=managed, venv=venv, uv=uv, req=req, wheel=wheel, report=report,
+            )
+            self.assertEqual(0, proc.returncode, proc.stdout + '\n' + proc.stderr)
+            self.assertFalse(marker.exists(), 'uv must not run when tooling already present')
+            self.assertIn('skip upgrade', (proc.stdout + proc.stderr).lower())
+
+    def test_rejects_paths_outside_managed_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'NQD-Deploy'
+            foreign = Path(tmp) / 'AI-Eval-Deploy'
+            managed.mkdir()
+            foreign.mkdir()
+            venv = foreign / 'bad-venv'
+            wheel = managed / 'wheelhouse-linux-cp312'
+            report = managed / 'logs' / 'deps-report.json'
+            req = managed / 'requirements.txt'
+            req.write_text('fastapi==0.116.1\n', encoding='utf-8')
+            uv = managed / 'mock-uv'
+            self._write_mock_uv(uv, managed / 'uv-called.txt')
+            subprocess.run([self._py(), '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True)
+
+            proc = self._run_bootstrap(
+                managed=managed, venv=venv, uv=uv, req=req, wheel=wheel, report=report,
+            )
+            self.assertNotEqual(0, proc.returncode)
+            self.assertIn('outside nuclear managed root', proc.stderr + proc.stdout)
+
+
 class CliSubprocessPathJsonTests(unittest.TestCase):
     """Real CLI subprocesses: Path must be str at JSON boundary (repro on PosixPath/Mac)."""
 
@@ -589,10 +768,14 @@ class WindowsFixTests(unittest.TestCase):
 
     def test_prepare_wheels_uses_exec_and_lf_copy_not_sed_on_repo(self):
         text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
-        self.assertIn('wsl.exe -d $Distro --exec /bin/bash $script', text)
+        self.assertIn('$wslOut = & wsl.exe -d $Distro --exec @wslArgs', text)
+        self.assertIn('Set-NqdWheelPrepResultFromWsl', text)
+        self.assertIn('-Result ([ref]$wheelDir)', text)
+        self.assertNotIn('$wheelDir = Prepare-WheelsInWsl', text)
         self.assertIn('wsl-run', text)
         self.assertIn('write-lf-copy', text)
         self.assertIn('--managed-root', text)
+        self.assertIn('--uv-cache', text)
         self.assertNotRegex(text, r"&\s*wsl.*bash\s+-lc")
         self.assertNotRegex(text, r"sed\s+-i")
 
@@ -660,6 +843,14 @@ class WindowsFixTests(unittest.TestCase):
         text = (ROOT / 'deploy/nqd-wsl-prepare-wheels-v2.sh').read_text(encoding='utf-8')
         self.assertIn('--managed-root', text)
         self.assertIn('assert_under_managed', text)
+        self.assertIn('bootstrap_pip_with_uv', text)
+        self.assertIn('--cache-dir', text)
+        self.assertIn('--no-config', text)
+        self.assertIn('skip upgrade', text)
+        self.assertIn('venv --without-pip', text)
+        self.assertIn('NQD_WSL_BOOTSTRAP_ONLY', text)
+        # Must not delete whole venv merely because pip is missing.
+        self.assertIn('keeping venv and bootstrapping', text)
         # Negative name blocklist alone is not the safety model anymore.
         self.assertNotIn('*bid*|*评标*', text)
 
