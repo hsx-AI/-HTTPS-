@@ -4,7 +4,7 @@
 # Keep UTF-8 with BOM for Windows PowerShell 5.1.
 # Never put SSH passwords, sudo passwords, tokens, or private keys in this file.
 
-# Separate work root from the AI bid-evaluation deploy directory.
+# Nuclear-only Windows work root (leaf name must be NQD-Deploy). Do not point at other projects.
 $NqdWorkRoot = 'D:\NQD-Deploy'
 
 # Public repository.

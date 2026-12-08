@@ -34,23 +34,50 @@ Usage:
 EOF
 }
 
+assert_under_deploy_root() {
+  local label=$1 path=$2
+  [[ -n ${DEPLOY_ROOT:-} ]] || fail "assert_under_deploy_root: DEPLOY_ROOT unset ($label)"
+  local root abs
+  root=$(readlink -f "$DEPLOY_ROOT")
+  abs=$(readlink -f "$path" 2>/dev/null || true)
+  if [[ -z $abs ]]; then
+    local parent base
+    parent=$(dirname -- "$path")
+    base=$(basename -- "$path")
+    parent=$(readlink -f "$parent")
+    abs="$parent/$base"
+  fi
+  case $abs in
+    "$root"|"$root"/*) ;;
+    *) fail "拒绝${label}：路径不在核电 DEPLOY_ROOT($root) 内：$abs" ;;
+  esac
+}
+
+safe_rm_rf() {
+  local path=$1
+  assert_under_deploy_root delete "$path"
+  [[ $(readlink -f "$path") == $(readlink -f "$DEPLOY_ROOT") ]] && fail "拒绝删除 DEPLOY_ROOT 本身"
+  rm -rf "$path"
+}
+
 restore_tree() {
   local live=$1 backup=$2
+  assert_under_deploy_root restore-live "$live"
+  assert_under_deploy_root restore-backup "$backup"
   if [[ -e $backup || -L $backup ]]; then
-    rm -rf "$live"
+    safe_rm_rf "$live"
     mv "$backup" "$live"
   fi
 }
 
 cleanup_temps() {
   if [[ -n ${extract_root:-} && -d ${extract_root:-} ]]; then
-    rm -rf "$extract_root"
+    safe_rm_rf "$extract_root"
   fi
   if [[ -n ${candidate_venv:-} && -d ${candidate_venv:-} ]]; then
-    rm -rf "$candidate_venv"
+    safe_rm_rf "$candidate_venv"
   fi
 }
-
 on_error() {
   local code=${1:-$?}
   trap - ERR
@@ -105,10 +132,10 @@ for key in DEPLOY_ROOT DEPLOY_SERVICE_USER DEPLOY_SERVICE DEPLOY_PYTHON DEPLOY_E
 done
 [[ $DEPLOY_ROOT == /* && $DEPLOY_PYTHON == /* && $DEPLOY_ENV_FILE == /* ]] || fail '部署路径必须是绝对路径'
 
-# Refuse AI bid-evaluation style roots if misconfigured.
-case $DEPLOY_ROOT in
-  *bid*|*评标*|*ai-eval*|*AI-Eval*) fail "DEPLOY_ROOT 疑似其他项目目录：$DEPLOY_ROOT" ;;
-esac
+# Positive identity for this board only (not a foreign-name blocklist).
+[[ $DEPLOY_ROOT == /srv/nuclear-quality-dashboard ]] || fail "DEPLOY_ROOT 必须是 /srv/nuclear-quality-dashboard，拒绝：$DEPLOY_ROOT"
+[[ $DEPLOY_SERVICE == nuclear-quality-dashboard-api || $DEPLOY_SERVICE == nuclear-quality-dashboard-api.service ]] || \
+  fail "DEPLOY_SERVICE 必须是核电 API 服务名，拒绝：$DEPLOY_SERVICE"
 
 for command in tar systemctl nginx curl "$DEPLOY_PYTHON" runuser flock rsync; do
   command -v "$command" >/dev/null || fail "缺少命令：$command"
@@ -296,13 +323,13 @@ shopt -u dotglob nullglob
 payload=$stage
 cleanup_extract_only() {
   if [[ -n ${extract_root:-} && -d ${extract_root:-} ]]; then
-    rm -rf "$extract_root"
+    safe_rm_rf "$extract_root"
     extract_root=''
   fi
 }
 cleanup_extract_only
 if [[ -e $stage/data ]]; then
-  rm -rf "$stage/data"
+  safe_rm_rf "$stage/data"
   printf '已丢弃发布包中的 data/，线上业务库不受影响。\n'
 fi
 
@@ -365,9 +392,11 @@ systemctl stop "$DEPLOY_SERVICE"
 # Replace symlink with real directory if needed, then rsync content.
 materialize_dir() {
   local live=$1
+  assert_under_deploy_root materialize "$live"
   if [[ -L $live ]]; then
     local tmp=${live}.v2-materialize
-    rm -rf "$tmp"
+    assert_under_deploy_root materialize-tmp "$tmp"
+    safe_rm_rf "$tmp"
     mkdir -p "$tmp"
     cp -a "$live/." "$tmp/" 2>/dev/null || true
     unlink "$live"
@@ -385,7 +414,7 @@ if [[ $venv_action == rebuild ]]; then
   step='重建正式虚拟环境到稳定路径'
   materialize_dir "$DEPLOY_ROOT/venv"
   # Recreate at the exact stable path so shebangs match systemd ExecStart.
-  rm -rf "$DEPLOY_ROOT/venv"
+  safe_rm_rf "$DEPLOY_ROOT/venv"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$DEPLOY_ROOT/venv"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_ROOT/venv/bin/python" -m pip install --no-index --find-links="$stage/python-wheels" -r "$stage/dashboard_api/requirements.txt"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_ROOT/venv/bin/python" -m pip check

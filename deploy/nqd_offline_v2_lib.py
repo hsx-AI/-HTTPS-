@@ -367,6 +367,84 @@ def write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
 
+def is_path_within(path: Path, root: Path) -> bool:
+    """True if path is root or a descendant. Positive allowlist helper (not a name blocklist)."""
+    try:
+        path = Path(path).resolve()
+        root = Path(root).resolve()
+    except OSError:
+        return False
+    if path == root:
+        return True
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def assert_managed_path(path: Path | str, allowed_roots: Iterable[Path | str], *, action: str) -> Path:
+    """Refuse cleanup/overwrite/restore targets outside configured nuclear roots."""
+    target = Path(path)
+    roots = [Path(r) for r in allowed_roots]
+    if not roots:
+        raise SystemExit(f'refused {action}: no nuclear managed roots configured')
+    for root in roots:
+        if is_path_within(target, root):
+            try:
+                return target.resolve()
+            except OSError:
+                return target
+    root_list = ', '.join(str(Path(r)) for r in roots)
+    raise SystemExit(f'refused {action} outside nuclear managed roots ({root_list}): {target}')
+
+
+def safe_rmtree(path: Path | str, allowed_roots: Iterable[Path | str]) -> None:
+    target = assert_managed_path(path, allowed_roots, action='delete-tree')
+    if target.exists():
+        if not target.is_dir():
+            raise SystemExit(f'refused delete-tree on non-directory: {target}')
+        # Never delete the managed root itself—only descendants.
+        for root in allowed_roots:
+            if Path(target).resolve() == Path(root).resolve():
+                raise SystemExit(f'refused delete of managed root itself: {target}')
+        shutil.rmtree(target)
+
+
+def write_lf_copy(source: Path, destination: Path, allowed_roots: Iterable[Path | str] | None = None) -> Path:
+    """Copy text to destination as UTF-8 LF without BOM. Does not modify source."""
+    source = Path(source)
+    destination = Path(destination)
+    if allowed_roots is not None:
+        assert_managed_path(destination, allowed_roots, action='write-lf-copy')
+    raw = source.read_bytes()
+    text = raw.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(text.encode('utf-8'))
+    return destination
+
+
+def build_entry_forward_params(
+    *,
+    config_path: str,
+    commit: str = '',
+    preflight_only: bool = False,
+    package_only: bool = False,
+    skip_fetch: bool = False,
+) -> dict:
+    """Mirror of deploy/nqd-windows-entry/deploy-nqd.ps1 named-parameter splat."""
+    params: dict = {'ConfigPath': config_path}
+    if commit and commit.strip():
+        params['Commit'] = commit
+    if preflight_only:
+        params['PreflightOnly'] = True
+    if package_only:
+        params['PackageOnly'] = True
+    if skip_fetch:
+        params['SkipFetch'] = True
+    return params
+
+
 def cmd_filter(args: argparse.Namespace) -> int:
     removed = remove_forbidden(Path(args.stage))
     print(json.dumps({'removed': removed}, ensure_ascii=False))
@@ -416,6 +494,25 @@ def cmd_backup_sqlite(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_assert_managed(args: argparse.Namespace) -> int:
+    assert_managed_path(args.path, args.root, action=args.action)
+    print('managed OK')
+    return 0
+
+
+def cmd_safe_rmtree(args: argparse.Namespace) -> int:
+    safe_rmtree(args.path, args.root)
+    print('removed' if not Path(args.path).exists() else 'missing')
+    return 0
+
+
+def cmd_write_lf_copy(args: argparse.Namespace) -> int:
+    roots = args.root or None
+    out = write_lf_copy(Path(args.source), Path(args.destination), roots)
+    print(out)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='NQD offline deploy V2 helpers')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -457,6 +554,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('source')
     p.add_argument('destination')
     p.set_defaults(func=cmd_backup_sqlite)
+
+    p = sub.add_parser('assert-managed')
+    p.add_argument('path')
+    p.add_argument('--root', action='append', required=True)
+    p.add_argument('--action', default='access')
+    p.set_defaults(func=cmd_assert_managed)
+
+    p = sub.add_parser('safe-rmtree')
+    p.add_argument('path')
+    p.add_argument('--root', action='append', required=True)
+    p.set_defaults(func=cmd_safe_rmtree)
+
+    p = sub.add_parser('write-lf-copy')
+    p.add_argument('source')
+    p.add_argument('destination')
+    p.add_argument('--root', action='append', default=[])
+    p.set_defaults(func=cmd_write_lf_copy)
     return parser
 
 

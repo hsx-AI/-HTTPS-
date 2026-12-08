@@ -6,7 +6,7 @@
 .DESCRIPTION
   Creates D:\NQD-Deploy layout, clones/fetches the public repo, installs the fixed
   entry D:\NQD-Deploy\scripts\deploy-nqd.ps1, and checks WSL Ubuntu-24.04 + Python 3.12.
-  Does not modify any AI bid-evaluation environment.
+  Does not modify any AI bid-evaluation environment, shared tools, or global Python.
   Daily deploy afterwards:
     & "D:\NQD-Deploy\scripts\deploy-nqd.ps1"
 #>
@@ -16,7 +16,9 @@ param(
   [string]$RepoUrl = 'https://github.com/hsx-AI/-HTTPS-.git',
   [string]$RepoDirName = 'nuclear-quality-dashboard-src',
   [string]$Branch = 'main',
-  [string]$WslDistro = 'Ubuntu-24.04'
+  [string]$WslDistro = 'Ubuntu-24.04',
+  [string]$WslPython = '/usr/bin/python3.12',
+  [string]$ExpectedPythonPrefix = '3.12'
 )
 
 Set-StrictMode -Version Latest
@@ -25,19 +27,61 @@ $ErrorActionPreference = 'Stop'
 function Fail([string]$Message) { throw "NQD V2 首次接入失败：$Message" }
 function Step([string]$Message) { Write-Host ""; Write-Host "==> $Message" -ForegroundColor Cyan }
 
+function Assert-NqdWorkRoot([string]$Root) {
+  if ([string]::IsNullOrWhiteSpace($Root)) { Fail 'WorkRoot 为空' }
+  if (-not [System.IO.Path]::IsPathRooted($Root)) { Fail "WorkRoot 必须是绝对路径：$Root" }
+  $full = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  # Positive identity: nuclear Windows work root only (not a shared or foreign project tree).
+  $leaf = Split-Path -Leaf $full
+  if ($leaf -cne 'NQD-Deploy') {
+    Fail "WorkRoot 必须是核电专用目录（叶名 NQD-Deploy），拒绝：$full"
+  }
+  return $full
+}
+
+function Test-NqdWslPython {
+  param(
+    [Parameter(Mandatory = $true)][string]$Distro,
+    [Parameter(Mandatory = $true)][string]$PythonPath,
+    [Parameter(Mandatory = $true)][string]$ExpectedPrefix
+  )
+
+  # Use --exec (no bash -lc) to avoid nested-quote syntax errors seen on PS 5.1.
+  $output = & wsl.exe -d $Distro --exec $PythonPath --version 2>&1
+  $code = $LASTEXITCODE
+  $text = ($output | Out-String).Trim()
+
+  if ($code -ne 0) {
+    $joined = ($text + ' ' + ($output | ForEach-Object { "$_" } | Out-String)).ToLowerInvariant()
+    if ($joined -match 'no such file|not found|cannot execute|execv') {
+      Fail "WSL($Distro) 中未找到可执行文件 $PythonPath（exit=$code）。请在该发行版安装独立的 Python $ExpectedPrefix；不要改动其他项目的 Python，不要重装 WSL 或改全局默认 Python。输出：$text"
+    }
+    Fail "WSL($Distro) 调用 $PythonPath --version 失败（exit=$code），更像是调用/环境错误而非版本字符串解析问题。输出：$text"
+  }
+
+  if ($text -notmatch 'Python\s+(\d+\.\d+(?:\.\d+)?)') {
+    Fail "WSL($Distro) $PythonPath --version 输出无法解析为版本号：$text"
+  }
+  $ver = $Matches[1]
+  if (-not $ver.StartsWith($ExpectedPrefix)) {
+    Fail "WSL($Distro) $PythonPath 版本为 $ver，需要 $ExpectedPrefix.x。不要改用或其他项目的解释器。"
+  }
+  return $ver
+}
+
 foreach ($name in @('git', 'npm', 'ssh', 'scp', 'tar', 'wsl')) {
   if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
     Fail "缺少命令：$name"
   }
 }
 
-Step "创建工作区 $WorkRoot"
+$WorkRoot = Assert-NqdWorkRoot $WorkRoot
+
+Step "创建核电工作区 $WorkRoot"
 New-Item -ItemType Directory -Force -Path $WorkRoot | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot 'scripts') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot 'packages') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot 'logs') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot 'wheelhouse-linux-cp312') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot 'wsl-python312') | Out-Null
+foreach ($sub in @('scripts', 'packages', 'logs', 'wheelhouse-linux-cp312', 'wsl-python312', 'wsl-run')) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $WorkRoot $sub) | Out-Null
+}
 
 $repo = Join-Path $WorkRoot $RepoDirName
 if (-not (Test-Path -LiteralPath (Join-Path $repo '.git'))) {
@@ -73,23 +117,19 @@ if (-not (Test-Path -LiteralPath $entrySrc)) { Fail "缺少 $entrySrc" }
 Copy-Item -LiteralPath $entrySrc -Destination $entryDst -Force
 
 Step "检查 WSL 发行版 $WslDistro"
-& wsl -l -q | Out-String | ForEach-Object { $_ } | Out-Null
-$distros = & wsl -l -q
+$distros = & wsl.exe -l -q
 $distroOk = $false
 foreach ($line in $distros) {
-  $name = ($line -replace '\u0000', '').Trim()
+  $name = (($line -replace '\u0000', '') + '').Trim()
   if ($name -eq $WslDistro) { $distroOk = $true }
 }
 if (-not $distroOk) {
-  Fail "未找到 WSL 发行版 $WslDistro。请先安装该发行版；不要重装/改默认 Python 以迁就其他项目。"
+  Fail "未找到 WSL 发行版 $WslDistro。请使用已有发行版；不要为迁就本项目重装 WSL 或修改全局默认 Python。"
 }
 
-Step '检查 WSL 内独立 Python 3.12'
-$pyCheck = & wsl -d $WslDistro -- bash -lc '/usr/bin/python3.12 -c "import sys; print(\"%d.%d.%d\" % sys.version_info[:3])"'
-if ($LASTEXITCODE -ne 0) {
-  Fail 'WSL 中 /usr/bin/python3.12 不可用。请在该发行版安装 python3.12，禁止改动 AI 评标的 Python 3.11 环境。'
-}
-Write-Host "WSL Python: $pyCheck"
+Step "检查 WSL 内独立 Python（--exec $WslPython --version）"
+$pyVer = Test-NqdWslPython -Distro $WslDistro -PythonPath $WslPython -ExpectedPrefix $ExpectedPythonPrefix
+Write-Host "WSL Python OK: $WslPython -> $pyVer"
 
 Write-Host ""
 Write-Host '首次接入完成。以后每次只需：' -ForegroundColor Green

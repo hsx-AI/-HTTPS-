@@ -30,11 +30,22 @@ if (-not (Test-Path -LiteralPath $orchestrator)) {
   throw "Missing $orchestrator. Run deploy\install-nqd-windows-v2.ps1 once first."
 }
 
-$argsList = @('-ConfigPath', $ConfigPath)
-if (-not [string]::IsNullOrWhiteSpace($Commit)) { $argsList += @('-Commit', $Commit) }
-if ($PreflightOnly) { $argsList += '-PreflightOnly' }
-if ($PackageOnly) { $argsList += '-PackageOnly' }
-if ($SkipFetch) { $argsList += '-SkipFetch' }
+# Named-parameter splat for PowerShell scripts (not a string argv of '-ConfigPath', value).
+$forward = @{
+  ConfigPath = $ConfigPath
+}
+if (-not [string]::IsNullOrWhiteSpace($Commit)) {
+  $forward['Commit'] = $Commit
+}
+if ($PreflightOnly) {
+  $forward['PreflightOnly'] = $true
+}
+if ($PackageOnly) {
+  $forward['PackageOnly'] = $true
+}
+if ($SkipFetch) {
+  $forward['SkipFetch'] = $true
+}
 
-& $orchestrator @argsList
+& $orchestrator @forward
 exit $LASTEXITCODE

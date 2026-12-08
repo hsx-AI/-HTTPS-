@@ -40,6 +40,23 @@ function Require-Command([string]$Name) {
 function Assert-ConfigValue([string]$Name, $Value) {
   if ($null -eq $Value -or [string]::IsNullOrWhiteSpace([string]$Value)) { Fail "配置缺少 $Name" }
 }
+function Get-NqdFullPath([string]$PathValue) {
+  return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\', '/')
+}
+function Assert-NqdManagedPath {
+  param(
+    [Parameter(Mandatory = $true)][string]$PathValue,
+    [Parameter(Mandatory = $true)][string]$ManagedRoot,
+    [Parameter(Mandatory = $true)][string]$Action
+  )
+  $root = Get-NqdFullPath $ManagedRoot
+  $full = Get-NqdFullPath $PathValue
+  if ($full -ne $root -and -not $full.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) `
+      -and -not $full.StartsWith($root + '/', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "拒绝${Action}：路径不在核电工作区 $root 内：$full"
+  }
+  return $full
+}
 function Invoke-Git {
   param([Parameter(Mandatory = $true)][string[]]$GitArgs, [string]$WorkDir)
   & git -C $WorkDir @GitArgs
@@ -181,14 +198,40 @@ function Prepare-WheelsInWsl {
     [string]$PythonVersion
   )
 
+  $workRootFull = Assert-NqdManagedPath -PathValue $WorkRoot -ManagedRoot $WorkRoot -Action '使用工作区'
   $reqWin = Join-Path $Repo 'dashboard_api\requirements.txt'
   if (-not (Test-Path -LiteralPath $reqWin)) { Fail '缺少 dashboard_api/requirements.txt' }
-  $wheelWin = Join-Path $WorkRoot 'wheelhouse-linux-cp312'
-  $reportWin = Join-Path $WorkRoot 'logs\deps-report.json'
-  $scriptWin = Join-Path $Repo 'deploy\nqd-wsl-prepare-wheels-v2.sh'
+  $wheelWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wheelhouse-linux-cp312') -ManagedRoot $workRootFull -Action '准备 wheel 缓存'
+  $reportWin = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'logs\deps-report.json') -ManagedRoot $workRootFull -Action '写依赖报告'
+  $scriptSrc = Join-Path $Repo 'deploy\nqd-wsl-prepare-wheels-v2.sh'
+  if (-not (Test-Path -LiteralPath $scriptSrc)) { Fail '缺少 deploy/nqd-wsl-prepare-wheels-v2.sh' }
+
+  # LF copy under nuclear work root only. Never sed/chmod the tracked repo copy.
+  $runDir = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wsl-run') -ManagedRoot $workRootFull -Action '准备 WSL 运行副本'
+  New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+  $scriptWin = Join-Path $runDir 'nqd-wsl-prepare-wheels-v2.sh'
+  # Prefer shared lib when Windows Python is available; otherwise byte-normalize locally.
+  $libPath = Join-Path $Repo 'deploy\nqd_offline_v2_lib.py'
+  $wrote = $false
+  foreach ($candidate in @('py', 'python', 'python3')) {
+    if (Get-Command $candidate -ErrorAction SilentlyContinue) {
+      & $candidate $libPath write-lf-copy $scriptSrc $scriptWin --root $workRootFull
+      if ($LASTEXITCODE -eq 0) { $wrote = $true; break }
+    }
+  }
+  if (-not $wrote) {
+    $raw = [System.IO.File]::ReadAllBytes($scriptSrc)
+    $offset = 0
+    if ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) { $offset = 3 }
+    $text = [System.Text.Encoding]::UTF8.GetString($raw, $offset, $raw.Length - $offset)
+    $text = $text -replace "`r`n", "`n" -replace "`r", "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($scriptWin, $text, $utf8NoBom)
+  }
 
   function Convert-ToWslPath([string]$WinPath) {
-    $out = & wsl -d $Distro -- wslpath -a "$WinPath"
+    # Prefer --exec to avoid shell quoting.
+    $out = & wsl.exe -d $Distro --exec wslpath -a "$WinPath"
     if ($LASTEXITCODE -ne 0) { Fail "wslpath 失败：$WinPath" }
     return ($out | Select-Object -Last 1).ToString().Trim()
   }
@@ -197,12 +240,24 @@ function Prepare-WheelsInWsl {
   $wheel = Convert-ToWslPath $wheelWin
   $report = Convert-ToWslPath $reportWin
   $script = Convert-ToWslPath $scriptWin
+  $managed = Convert-ToWslPath $workRootFull
   if ([string]::IsNullOrWhiteSpace($WslVenv)) {
-    $WslVenv = Convert-ToWslPath (Join-Path $WorkRoot 'wsl-python312\nqd-wheel-venv')
+    $WslVenv = Convert-ToWslPath (Join-Path $workRootFull 'wsl-python312\nqd-wheel-venv')
   }
+  # WSL script enforces --managed-root allowlist before creating/deleting venv or wheels.
 
-  Write-Step "WSL($Distro) 使用独立 Python $PythonVersion 解析/下载 Linux 轮子"
-  & wsl -d $Distro -- bash -lc "sed -i 's/\r$//' '$script' && chmod +x '$script' && '$script' --requirements '$req' --wheel-dir '$wheel' --report '$report' --python '$WslPython' --venv '$WslVenv' --platform '$Platform' --abi '$Abi' --python-version '$PythonVersion'"
+  Write-Step "WSL($Distro) 使用独立 Python $PythonVersion 解析/下载 Linux 轮子（--exec，不改仓库源码）"
+  # Separate argv via --exec /bin/bash script args... (no bash -lc string concatenation).
+  & wsl.exe -d $Distro --exec /bin/bash $script `
+    --requirements $req `
+    --wheel-dir $wheel `
+    --report $report `
+    --python $WslPython `
+    --venv $WslVenv `
+    --managed-root $managed `
+    --platform $Platform `
+    --abi $Abi `
+    --python-version $PythonVersion
   if ($LASTEXITCODE -ne 0) { Fail 'WSL 轮子准备失败（可能缺 manylinux 轮子或需要源码/系统库）。已停止。' }
   $wheels = @(Get-ChildItem -LiteralPath $wheelWin -File -Filter '*.whl' -ErrorAction SilentlyContinue)
   if ($wheels.Count -lt 1) { Fail 'wheelhouse 为空' }
@@ -424,8 +479,16 @@ Assert-ConfigValue 'NqdPythonVersion' $NqdPythonVersion
 Assert-ConfigValue 'NqdPipPlatform' $NqdPipPlatform
 Assert-ConfigValue 'NqdSshHost' $NqdSshHost
 Assert-ConfigValue 'NqdSshUser' $NqdSshUser
+$NqdWorkRoot = Get-NqdFullPath $NqdWorkRoot
+if ((Split-Path -Leaf $NqdWorkRoot) -cne 'NQD-Deploy') {
+  Fail "NqdWorkRoot 必须是核电专用目录（叶名 NQD-Deploy），拒绝：$NqdWorkRoot"
+}
 if (-not (Get-Variable -Name NqdRemotePackageDir -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace([string]$NqdRemotePackageDir)) {
   $NqdRemotePackageDir = '/srv/nuclear-quality-dashboard/deploy-inbox'
+}
+# Remote inbox must stay under the nuclear deploy root, not a shared/foreign path.
+if ($NqdRemotePackageDir -notmatch '^/srv/nuclear-quality-dashboard(/|$)') {
+  Fail "NqdRemotePackageDir 必须位于 /srv/nuclear-quality-dashboard 下：$NqdRemotePackageDir"
 }
 if (-not (Get-Variable -Name NqdSshExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdSshExe)) { $NqdSshExe = 'ssh' }
 if (-not (Get-Variable -Name NqdScpExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdScpExe)) { $NqdScpExe = 'scp' }

@@ -323,11 +323,102 @@ class ScriptPresenceTests(unittest.TestCase):
         ):
             self.assertTrue((deploy / rel).is_file(), rel)
         # PS1 V2 must start with UTF-8 BOM
-        for rel in ('deploy-nqd-v2.ps1', 'install-nqd-windows-v2.ps1', 'nqd-windows-entry/deploy-nqd.ps1'):
+        for rel in ('deploy-nqd-v2.ps1', 'install-nqd-windows-v2.ps1', 'nqd-windows-entry/deploy-nqd.ps1', 'offline-windows-v2.conf.example.ps1'):
             self.assertTrue((deploy / rel).read_bytes().startswith(b'\xef\xbb\xbf'), rel)
         # bash syntax
         for rel in ('update-linux-offline-v2.sh', 'nqd-wsl-prepare-wheels-v2.sh'):
             subprocess.check_call(['bash', '-n', str(deploy / rel)])
+
+
+class WindowsFixTests(unittest.TestCase):
+    def test_install_uses_exec_not_bash_lc_for_python(self):
+        text = (ROOT / 'deploy/install-nqd-windows-v2.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('wsl.exe -d $Distro --exec $PythonPath --version', text)
+        self.assertNotRegex(text, r"&\s*wsl.*bash\s+-lc")
+        self.assertIn('Test-NqdWslPython', text)
+        self.assertIn('no such file|not found|cannot execute|execv', text)
+
+    def test_prepare_wheels_uses_exec_and_lf_copy_not_sed_on_repo(self):
+        text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('wsl.exe -d $Distro --exec /bin/bash $script', text)
+        self.assertIn('wsl-run', text)
+        self.assertIn('write-lf-copy', text)
+        self.assertIn('--managed-root', text)
+        self.assertNotRegex(text, r"&\s*wsl.*bash\s+-lc")
+        self.assertNotRegex(text, r"sed\s+-i")
+
+    def test_entry_named_parameter_splat(self):
+        text = (ROOT / 'deploy/nqd-windows-entry/deploy-nqd.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('$forward = @{', text)
+        self.assertIn('ConfigPath = $ConfigPath', text)
+        self.assertIn("& $orchestrator @forward", text)
+        self.assertNotIn("$argsList = @('-ConfigPath'", text)
+
+        spaced = r'D:\NQD Deploy\offline-windows.conf.ps1'
+        params = lib.build_entry_forward_params(
+            config_path=spaced,
+            commit='abc1234',
+            preflight_only=True,
+            package_only=False,
+            skip_fetch=True,
+        )
+        self.assertEqual(spaced, params['ConfigPath'])
+        self.assertEqual('abc1234', params['Commit'])
+        self.assertTrue(params['PreflightOnly'])
+        self.assertTrue(params['SkipFetch'])
+        self.assertNotIn('PackageOnly', params)
+
+        minimal = lib.build_entry_forward_params(config_path=r'D:\NQD-Deploy\offline-windows.conf.ps1')
+        self.assertEqual(['ConfigPath'], list(minimal.keys()))
+
+    def test_lf_copy_does_not_modify_source_and_strips_crlf_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'NQD-Deploy'
+            src = root / 'repo' / 'script.sh'
+            dst = root / 'wsl-run' / 'script.sh'
+            _write(src, binary=b'\xef\xbb\xbf#!/bin/bash\r\necho hi\r\n')
+            before = src.read_bytes()
+            lib.write_lf_copy(src, dst, [root])
+            self.assertEqual(before, src.read_bytes())
+            out = dst.read_bytes()
+            self.assertFalse(out.startswith(b'\xef\xbb\xbf'))
+            self.assertNotIn(b'\r', out)
+            self.assertTrue(out.startswith(b'#!/bin/bash\n'))
+
+    def test_cross_project_path_refused_without_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nuclear = Path(tmp) / 'NQD-Deploy'
+            foreign = Path(tmp) / 'AI-Eval-Deploy' / 'wheels'
+            keep = foreign / 'keep.txt'
+            _write(keep, 'DO-NOT-DELETE')
+            nuclear.mkdir(parents=True)
+            with self.assertRaises(SystemExit) as ctx:
+                lib.safe_rmtree(foreign, [nuclear])
+            self.assertIn('outside nuclear managed roots', str(ctx.exception))
+            self.assertTrue(keep.exists())
+            self.assertEqual('DO-NOT-DELETE', keep.read_text(encoding='utf-8'))
+
+            # Allowed delete only under nuclear root; still refuse deleting the root itself.
+            victim = nuclear / 'wheelhouse-linux-cp312'
+            _write(victim / 'x.whl', 'wheel')
+            lib.safe_rmtree(victim, [nuclear])
+            self.assertFalse(victim.exists())
+            with self.assertRaises(SystemExit):
+                lib.safe_rmtree(nuclear, [nuclear])
+            self.assertTrue(nuclear.exists())
+
+    def test_wsl_script_requires_managed_root(self):
+        text = (ROOT / 'deploy/nqd-wsl-prepare-wheels-v2.sh').read_text(encoding='utf-8')
+        self.assertIn('--managed-root', text)
+        self.assertIn('assert_under_managed', text)
+        # Negative name blocklist alone is not the safety model anymore.
+        self.assertNotIn('*bid*|*评标*', text)
+
+    def test_failure_messages_distinguish_python_problems(self):
+        text = (ROOT / 'deploy/install-nqd-windows-v2.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('未找到可执行文件', text)
+        self.assertIn('调用/环境错误', text)
+        self.assertIn('需要 $ExpectedPrefix.x', text)
 
 
 if __name__ == '__main__':
