@@ -315,6 +315,7 @@ class ScriptPresenceTests(unittest.TestCase):
             'nqd-wsl-prepare-wheels-v2.sh',
             'nqd_offline_v2_lib.py',
             'nqd-env-probe-v2.sh',
+            'nqd-v2-ps-helpers.ps1',
             'nqd-windows-entry/deploy-nqd.ps1',
             # V1 retained
             'deploy-nqd-windows.ps1',
@@ -565,20 +566,26 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
 
     def test_preflight_and_probe_flow_source_contracts(self):
         text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
+        helpers = (ROOT / 'deploy/nqd-v2-ps-helpers.ps1').read_text(encoding='utf-8')
         check_pos = text.index("Write-Host 'PreflightOnly：检查完成，不进入正式部署。'")
         apply_prompt = text.index("Read-Host '确认正式部署请输入 YES'")
         self.assertLess(check_pos, apply_prompt)
         self.assertIn('nqd-env-probe-v2.sh', text)
-        self.assertIn('validate-probe-result', text)
-        self.assertIn('--config-platform', text)
-        self.assertIn('--requirements', text)
-        self.assertIn('pip_platform', text)
+        self.assertIn('nqd-v2-ps-helpers.ps1', text)
+        self.assertIn('Ensure-NqdV2RemoteInboxConfig', helpers)
+        self.assertIn('Invoke-NqdNative', helpers)
+        self.assertIn('StdoutText', helpers)
+        self.assertIn('migrate-remote-inbox-config', helpers)
+        self.assertIn('[ref]$Result', text)
+        self.assertIn('-Result ([ref]$probeSummary)', text)
+        self.assertNotIn('$script:NqdProbeSummary = Invoke-RemoteProbe', text)
+        self.assertIn('Read-NqdProbeDecisionsFromFile', text)
         self.assertIn('/home/zns/nqd-deploy', text)
         self.assertNotIn('build-ssh-probe-command', text)
         self.assertNotIn('base64.b64decode', text)
 
         probe_start = text.index('function Invoke-RemoteProbe')
-        probe_end = text.index('function Ensure-NqdV2RemoteInboxConfig')
+        probe_end = text.index('function Build-FrontendV2')
         probe = text[probe_start:probe_end]
         self.assertIn("if ($RequestTty) { $sshRun += '-tt' }", probe)
         self.assertIn('sudo bash', probe)
@@ -586,12 +593,16 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
         self.assertNotRegex(probe, r'&\s*\$SshExe\s+@sshRun\s+2>&1')
         self.assertIn('$runExit = $LASTEXITCODE', probe)
         self.assertLess(probe.index('$runExit = $LASTEXITCODE'), probe.index('if ($runExit -ne 0)'))
+        self.assertIn('$Result.Value = $decisions', probe)
+        self.assertNotIn('return $decisions', probe)
 
         publish = text[text.index('function Publish-And-DeployV2'):]
         self.assertIn("mkdir -p '$RemoteInbox'", publish)
         self.assertNotIn('sudo mkdir -p', publish)
         self.assertIn("if ($RequestTty) { $sshCheck += '-tt' }", publish)
         self.assertIn('$NqdSshRequestTty = $true', text)
+
+        self.assertTrue((ROOT / 'tests/test_nqd_v2_powershell_returns.ps1').is_file())
 
         argv = lib.build_interactive_ssh_argv(
             target='zns@10.32.116.87',

@@ -30,38 +30,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Write-Step([string]$Message) {
-  Write-Host ""
-  Write-Host "==> $Message" -ForegroundColor Cyan
+$script:NqdV2HelperPath = Join-Path $PSScriptRoot 'nqd-v2-ps-helpers.ps1'
+if (-not (Test-Path -LiteralPath $script:NqdV2HelperPath)) {
+  throw "Windows 离线发布 V2 失败：缺少 $script:NqdV2HelperPath"
 }
-function Fail([string]$Message) { throw "Windows 离线发布 V2 失败：$Message" }
+. $script:NqdV2HelperPath
+
+function Write-Step([string]$Message) { Write-NqdStep $Message }
+function Fail([string]$Message) { Fail-Nqd $Message }
 function Require-Command([string]$Name) {
   if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) { Fail "缺少命令：$Name" }
 }
 function Assert-ConfigValue([string]$Name, $Value) {
   if ($null -eq $Value -or [string]::IsNullOrWhiteSpace([string]$Value)) { Fail "配置缺少 $Name" }
-}
-function Get-NqdFullPath([string]$PathValue) {
-  return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\', '/')
-}
-function Assert-NqdManagedPath {
-  param(
-    [Parameter(Mandatory = $true)][string]$PathValue,
-    [Parameter(Mandatory = $true)][string]$ManagedRoot,
-    [Parameter(Mandatory = $true)][string]$Action
-  )
-  $root = Get-NqdFullPath $ManagedRoot
-  $full = Get-NqdFullPath $PathValue
-  if ($full -ne $root -and -not $full.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) `
-      -and -not $full.StartsWith($root + '/', [System.StringComparison]::OrdinalIgnoreCase)) {
-    Fail "拒绝${Action}：路径不在核电工作区 $root 内：$full"
-  }
-  return $full
-}
-function Invoke-Git {
-  param([Parameter(Mandatory = $true)][string[]]$GitArgs, [string]$WorkDir)
-  & git -C $WorkDir @GitArgs
-  if ($LASTEXITCODE -ne 0) { Fail ("git " + ($GitArgs -join ' ') + " 失败，退出码 $LASTEXITCODE") }
 }
 
 function Get-NqdSshExtraArgs {
@@ -76,6 +57,14 @@ function Get-NqdSshExtraArgs {
   return @()
 }
 
+function Invoke-Git {
+  param([Parameter(Mandatory = $true)][string[]]$GitArgs, [string]$WorkDir)
+  # Git console output stays on the host; do not assign this helper's output.
+  & git -C $WorkDir @GitArgs
+  $gitExit = $LASTEXITCODE
+  if ($gitExit -ne 0) { Fail ("git " + ($GitArgs -join ' ') + " 失败，退出码 $gitExit") }
+}
+
 function Ensure-RepoV2 {
   param([string]$Root, [string]$Url, [string]$DirName, [string]$Branch, [string]$WantCommit, [switch]$NoFetch)
 
@@ -84,7 +73,8 @@ function Ensure-RepoV2 {
     Write-Step "克隆公开仓库到 $repo"
     New-Item -ItemType Directory -Force -Path $Root | Out-Null
     & git clone --branch $Branch $Url $repo
-    if ($LASTEXITCODE -ne 0) { Fail 'git clone 失败' }
+    $cloneExit = $LASTEXITCODE
+    if ($cloneExit -ne 0) { Fail "git clone 失败（exit=$cloneExit）" }
   }
 
   if (-not $NoFetch) {
@@ -95,9 +85,10 @@ function Ensure-RepoV2 {
   }
 
   $porcelain = & git -C $repo status --porcelain --untracked-files=no
-  if ($LASTEXITCODE -ne 0) { Fail 'git status 失败' }
-  if (-not [string]::IsNullOrWhiteSpace(($porcelain | Out-String).Trim())) {
-    Write-Host $porcelain
+  $statusExit = $LASTEXITCODE
+  if ($statusExit -ne 0) { Fail "git status 失败（exit=$statusExit）" }
+  if (-not [string]::IsNullOrWhiteSpace((Convert-NqdNativeOutputToText $porcelain))) {
+    Write-Host (Convert-NqdNativeOutputToText $porcelain)
     Fail '部署副本存在未提交的受跟踪修改。已停止，不会 force checkout/reset/clean。请先处理本地修改。'
   }
 
@@ -105,7 +96,6 @@ function Ensure-RepoV2 {
   if ([string]::IsNullOrWhiteSpace($target)) { $target = "origin/$Branch" }
 
   Write-Step "检出 $target（无 force）"
-  # Prefer detach to pinned commit without discarding local tracked changes (already refused above).
   if ($target -match '^[0-9a-fA-F]{7,40}$') {
     Invoke-Git -WorkDir $repo -GitArgs @('checkout', '--detach', $target)
   } else {
@@ -113,23 +103,25 @@ function Ensure-RepoV2 {
   }
 
   $script:RepoPath = $repo
-  $script:FullSha = (& git -C $repo rev-parse HEAD).Trim()
-  $script:ShortSha = (& git -C $repo rev-parse --short HEAD).Trim()
+  $headOut = & git -C $repo rev-parse HEAD
+  $headExit = $LASTEXITCODE
+  if ($headExit -ne 0) { Fail "无法解析提交号（exit=$headExit）" }
+  $script:FullSha = (Convert-NqdNativeOutputToText $headOut)
+  $shortOut = & git -C $repo rev-parse --short HEAD
+  $shortExit = $LASTEXITCODE
+  if ($shortExit -ne 0) { Fail "无法解析短提交号（exit=$shortExit）" }
+  $script:ShortSha = (Convert-NqdNativeOutputToText $shortOut)
   if (-not $script:FullSha) { Fail '无法解析提交号' }
   if (-not $NoFetch -and [string]::IsNullOrWhiteSpace($WantCommit)) {
-    $remoteSha = (& git -C $repo rev-parse "origin/$Branch").Trim()
+    $remoteOut = & git -C $repo rev-parse "origin/$Branch"
+    $remoteExit = $LASTEXITCODE
+    if ($remoteExit -ne 0) { Fail "无法解析 origin/$Branch（exit=$remoteExit）" }
+    $remoteSha = (Convert-NqdNativeOutputToText $remoteOut)
     if ($script:FullSha -ne $remoteSha) {
       Fail "本地 HEAD $script:FullSha 与 origin/$Branch $remoteSha 不一致"
     }
   }
   Write-Host "本次发布提交：$script:FullSha"
-}
-
-function Get-NqdPythonTool {
-  foreach ($candidate in @('py', 'python', 'python3')) {
-    if (Get-Command $candidate -ErrorAction SilentlyContinue) { return $candidate }
-  }
-  Fail '需要本机 Python 以构造 SSH 探测命令 / 配置兼容（不用于服务器运行）'
 }
 
 function Invoke-RemoteProbe {
@@ -147,7 +139,8 @@ function Invoke-RemoteProbe {
     [string]$LocalResultPath,
     [string]$ExpectedPythonPrefix,
     [string]$ConfigPlatform,
-    [string]$RequirementsPath
+    [string]$RequirementsPath,
+    [Parameter(Mandatory = $true)][ref]$Result
   )
 
   Write-Step '环境探测：上传脚本 → sudo -tt 交互执行 → 下载 JSON（不改生产权限/正式 venv）'
@@ -164,27 +157,40 @@ function Invoke-RemoteProbe {
   if (-not (Test-Path -LiteralPath $probeSrc)) { Fail "缺少 $probeSrc" }
 
   $py = Get-NqdPythonTool
-  $probeId = (& $py $LibPath new-probe-id | Select-Object -Last 1).ToString().Trim()
-  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($probeId)) { Fail '生成 probe_id 失败' }
+  $probeIdText = ''
+  $probeIdExit = 0
+  Invoke-NqdNative `
+    -FilePath $py `
+    -ArgumentList @($LibPath, 'new-probe-id') `
+    -FailMessage '生成 probe_id 失败' `
+    -StdoutText ([ref]$probeIdText) `
+    -ExitCode ([ref]$probeIdExit)
+  $probeId = $probeIdText.Trim()
+  if ([string]::IsNullOrWhiteSpace($probeId)) { Fail '生成 probe_id 失败' }
 
-  # LF/UTF-8 no BOM copy under nuclear Windows work root only (never sed tracked repo).
   $runDir = Assert-NqdManagedPath -PathValue (Join-Path $WorkRoot 'wsl-run') -ManagedRoot $WorkRoot -Action '准备探测脚本副本'
   New-Item -ItemType Directory -Force -Path $runDir | Out-Null
   $localProbe = Join-Path $runDir 'nqd-env-probe-v2.sh'
-  & $py $LibPath write-lf-copy $probeSrc $localProbe --root $WorkRoot
-  if ($LASTEXITCODE -ne 0) { Fail '探测脚本 LF 副本失败' }
+  $lfOut = ''
+  $lfExit = 0
+  Invoke-NqdNative `
+    -FilePath $py `
+    -ArgumentList @($LibPath, 'write-lf-copy', $probeSrc, $localProbe, '--root', $WorkRoot) `
+    -FailMessage '探测脚本 LF 副本失败' `
+    -StdoutText ([ref]$lfOut) `
+    -ExitCode ([ref]$lfExit)
 
   $target = "${SshUser}@${SshHost}"
   $extra = @()
   if ($null -ne $ExtraArgs) { $extra = @($ExtraArgs) }
 
-  # zns-owned workspace only; do not touch /srv/nuclear-quality-dashboard permissions.
   Write-Step "初始化核电远端工作区 $RemoteDeployRoot/{inbox,scripts,probes}"
   $mkCmd = "mkdir -p '$RemoteDeployRoot/inbox' '$remoteScripts' '$remoteProbes' && chmod 700 '$RemoteDeployRoot' && chmod 700 '$RemoteDeployRoot/inbox' '$remoteScripts' '$remoteProbes'"
   $sshMk = @()
   if ($RequestTty) { $sshMk += '-tt' }
   $sshMk += $extra
   $sshMk += @($target, $mkCmd)
+  # Interactive SSH: never assign/capture; keep console TTY for passwords.
   & $SshExe @sshMk
   $mkExit = $LASTEXITCODE
   if ($mkExit -ne 0) { Fail "创建远端核电工作区失败（exit=$mkExit）" }
@@ -202,7 +208,7 @@ function Invoke-RemoteProbe {
   if ($RequestTty) { $sshRun += '-tt' }
   $sshRun += $extra
   $sshRun += @($target, $runCmd)
-  # Do not capture interactive TTY output.
+  # Do not capture interactive TTY output (no assignment, no 2>&1).
   & $SshExe @sshRun
   $runExit = $LASTEXITCODE
   if ($runExit -ne 0) { Fail "远端环境探测失败（exit=$runExit）。未修改正式 venv/生产权限。" }
@@ -213,72 +219,23 @@ function Invoke-RemoteProbe {
   if ($scpDown -ne 0) { Fail "SCP 下载探测 JSON 失败（exit=$scpDown）" }
   if (-not (Test-Path -LiteralPath $LocalResultPath)) { Fail "本地探测结果不存在：$LocalResultPath" }
 
-  $validateArgs = @(
-    $LibPath, 'validate-probe-result', $LocalResultPath,
-    '--probe-id', $probeId,
-    '--python-prefix', $ExpectedPythonPrefix,
-    '--config-platform', $ConfigPlatform
-  )
-  if (-not [string]::IsNullOrWhiteSpace($RequirementsPath)) {
-    $validateArgs += @('--requirements', $RequirementsPath)
-  }
-  $validate = & $py @validateArgs
-  $valExit = $LASTEXITCODE
-  if ($valExit -ne 0) {
-    Fail "探测 JSON 校验失败（exit=$valExit）。可能是旧文件、损坏 JSON、架构冲突或非本次 probe_id。"
-  }
-  $jsonText = ($validate | Out-String).Trim()
-  try {
-    $decisions = $jsonText | ConvertFrom-Json
-  } catch {
-    Fail '探测决策 JSON 解析失败（拒绝损坏输出）'
-  }
-  if ([string]$decisions.probe_id -cne $probeId) {
-    Fail "探测决策 probe_id 不属于本次调用（期望 $probeId，得到 $($decisions.probe_id)）"
-  }
+  # Structured result comes only from the downloaded JSON file + validator — not from SSH text.
+  $decisions = Read-NqdProbeDecisionsFromFile `
+    -PythonExe $py `
+    -LibPath $LibPath `
+    -LocalResultPath $LocalResultPath `
+    -ProbeId $probeId `
+    -ExpectedPythonPrefix $ExpectedPythonPrefix `
+    -ConfigPlatform $ConfigPlatform `
+    -RequirementsPath $RequirementsPath
+
   Write-Host "探测 OK：$probeId；venv=$($decisions.python_full)；arch=$($decisions.machine)；packages=$($decisions.package_count)"
-  if ($null -ne $decisions.deps) {
+  if ($null -ne $decisions.PSObject.Properties['deps'] -and $null -ne $decisions.deps) {
     Write-Host "依赖对照（结构化 packages_freeze）：satisfied=$($decisions.deps.satisfied)；missing=$($decisions.deps.missing.Count)；installed=$($decisions.deps.installed_count)"
   }
-  return $decisions
-}
 
-function Ensure-NqdV2RemoteInboxConfig {
-  param(
-    [Parameter(Mandatory = $true)][string]$ConfigPath,
-    [Parameter(Mandatory = $true)][string]$LibPath,
-    [Parameter(Mandatory = $true)][string]$SshUser,
-    [AllowNull()][string]$CurrentValue
-  )
-
-  $py = Get-NqdPythonTool
-  $resolveJson = & $py $LibPath resolve-remote-inbox --current "$CurrentValue" --ssh-user $SshUser
-  if ($LASTEXITCODE -ne 0) {
-    Fail "NqdRemotePackageDir 不被 V2 接受：$CurrentValue（仅允许 /home/$SshUser/nqd-deploy/inbox）"
-  }
-  $resolved = $resolveJson | ConvertFrom-Json
-  $inbox = [string]$resolved.path
-  $deployRoot = [string]$resolved.deploy_root
-
-  if ([bool]$resolved.migrate) {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backup = "$ConfigPath.v2-compat-bak-$stamp"
-    Write-Host "兼容旧配置：NqdRemotePackageDir 从 '$CurrentValue' 迁移为 '$inbox'（$($resolved.reason)）" -ForegroundColor Yellow
-    Write-Host "将备份原配置到：$backup（不删除远端旧上传目录）" -ForegroundColor Yellow
-    & $py $LibPath migrate-remote-inbox-config $ConfigPath --new-value $inbox --ssh-user $SshUser --write --backup $backup
-    if ($LASTEXITCODE -ne 0) { Fail '写入 V2 兼容的远端工作区配置失败' }
-    Write-Host "已更新 NqdRemotePackageDir / NqdRemoteDeployRoot；主机/用户等其余项保留。" -ForegroundColor Green
-  }
-
-  if ($inbox -ne "/home/$SshUser/nqd-deploy/inbox") {
-    Fail "内部错误：V2 inbox 解析结果异常：$inbox"
-  }
-  return [pscustomobject]@{
-    Inbox     = $inbox
-    DeployRoot = $deployRoot
-    Scripts   = [string]$resolved.scripts
-    Probes    = [string]$resolved.probes
-  }
+  $Result.Value = $decisions
+  # No success-stream return: callers must use -Result and must not assign this function.
 }
 
 function Build-FrontendV2([string]$Repo) {
@@ -290,9 +247,11 @@ function Build-FrontendV2([string]$Repo) {
   Push-Location $front
   try {
     & npm ci
-    if ($LASTEXITCODE -ne 0) { Fail 'npm ci 失败' }
+    $npmCiExit = $LASTEXITCODE
+    if ($npmCiExit -ne 0) { Fail "npm ci 失败（exit=$npmCiExit）" }
     & npm run build
-    if ($LASTEXITCODE -ne 0) { Fail 'npm run build 失败' }
+    $npmBuildExit = $LASTEXITCODE
+    if ($npmBuildExit -ne 0) { Fail "npm run build 失败（exit=$npmBuildExit）" }
   } finally {
     Pop-Location
   }
@@ -325,17 +284,27 @@ function Prepare-WheelsInWsl {
   $scriptSrc = Join-Path $Repo 'deploy\nqd-wsl-prepare-wheels-v2.sh'
   if (-not (Test-Path -LiteralPath $scriptSrc)) { Fail '缺少 deploy/nqd-wsl-prepare-wheels-v2.sh' }
 
-  # LF copy under nuclear work root only. Never sed/chmod the tracked repo copy.
   $runDir = Assert-NqdManagedPath -PathValue (Join-Path $workRootFull 'wsl-run') -ManagedRoot $workRootFull -Action '准备 WSL 运行副本'
   New-Item -ItemType Directory -Force -Path $runDir | Out-Null
   $scriptWin = Join-Path $runDir 'nqd-wsl-prepare-wheels-v2.sh'
-  # Prefer shared lib when Windows Python is available; otherwise byte-normalize locally.
   $libPath = Join-Path $Repo 'deploy\nqd_offline_v2_lib.py'
   $wrote = $false
   foreach ($candidate in @('py', 'python', 'python3')) {
     if (Get-Command $candidate -ErrorAction SilentlyContinue) {
-      & $candidate $libPath write-lf-copy $scriptSrc $scriptWin --root $workRootFull
-      if ($LASTEXITCODE -eq 0) { $wrote = $true; break }
+      $copyText = ''
+      $copyExit = 0
+      try {
+        Invoke-NqdNative `
+          -FilePath $candidate `
+          -ArgumentList @($libPath, 'write-lf-copy', $scriptSrc, $scriptWin, '--root', $workRootFull) `
+          -FailMessage 'write-lf-copy 失败' `
+          -StdoutText ([ref]$copyText) `
+          -ExitCode ([ref]$copyExit)
+        $wrote = $true
+        break
+      } catch {
+        # Try next Python candidate.
+      }
     }
   }
   if (-not $wrote) {
@@ -349,10 +318,10 @@ function Prepare-WheelsInWsl {
   }
 
   function Convert-ToWslPath([string]$WinPath) {
-    # Prefer --exec to avoid shell quoting.
     $out = & wsl.exe -d $Distro --exec wslpath -a "$WinPath"
-    if ($LASTEXITCODE -ne 0) { Fail "wslpath 失败：$WinPath" }
-    return ($out | Select-Object -Last 1).ToString().Trim()
+    $wslPathExit = $LASTEXITCODE
+    if ($wslPathExit -ne 0) { Fail "wslpath 失败：$WinPath（exit=$wslPathExit）" }
+    return (Convert-NqdNativeOutputToText $out)
   }
 
   $req = Convert-ToWslPath $reqWin
@@ -363,10 +332,8 @@ function Prepare-WheelsInWsl {
   if ([string]::IsNullOrWhiteSpace($WslVenv)) {
     $WslVenv = Convert-ToWslPath (Join-Path $workRootFull 'wsl-python312\nqd-wheel-venv')
   }
-  # WSL script enforces --managed-root allowlist before creating/deleting venv or wheels.
 
   Write-Step "WSL($Distro) 使用独立 Python $PythonVersion 解析/下载 Linux 轮子（--exec，不改仓库源码）"
-  # Separate argv via --exec /bin/bash script args... (no bash -lc string concatenation).
   & wsl.exe -d $Distro --exec /bin/bash $script `
     --requirements $req `
     --wheel-dir $wheel `
@@ -377,11 +344,10 @@ function Prepare-WheelsInWsl {
     --platform $Platform `
     --abi $Abi `
     --python-version $PythonVersion
-  if ($LASTEXITCODE -ne 0) { Fail 'WSL 轮子准备失败（可能缺 manylinux 轮子或需要源码/系统库）。已停止。' }
+  $wslExit = $LASTEXITCODE
+  if ($wslExit -ne 0) { Fail "WSL 轮子准备失败（exit=$wslExit；可能缺 manylinux 轮子或需要源码/系统库）。已停止。" }
   $wheels = @(Get-ChildItem -LiteralPath $wheelWin -File -Filter '*.whl' -ErrorAction SilentlyContinue)
-  if ($wheels.Count -lt 1) { Fail 'wheelhouse 为空' }
-  Write-Host "已准备 $($wheels.Count) 个 Linux wheel"
-  return $wheelWin
+  return (Complete-NqdWheelPrepResult -WheelDir $wheelWin -WheelCount $wheels.Count)
 }
 
 function New-ReleasePackageV2 {
@@ -416,6 +382,7 @@ function New-ReleasePackageV2 {
     'update-linux-offline-v2.sh',
     'nqd-env-probe-v2.sh',
     'nqd_offline_v2_lib.py',
+    'nqd-v2-ps-helpers.ps1',
     'nqd-wsl-prepare-wheels-v2.sh',
     'nuclear-quality-dashboard-api.service',
     'nuclear-quality-dashboard.nginx.conf',
@@ -423,7 +390,6 @@ function New-ReleasePackageV2 {
     'offline-windows-v2.conf.example.ps1',
     'deploy-nqd-v2.ps1',
     'install-nqd-windows-v2.ps1',
-    # Keep references to V1 names inside package for documentation continuity only.
     'update-linux-offline.sh',
     'update-linux.sh'
   )
@@ -445,17 +411,13 @@ function New-ReleasePackageV2 {
   }
 
   $lib = Join-Path $Repo 'deploy\nqd_offline_v2_lib.py'
-  $py = 'python'
-  if (Get-Command py -ErrorAction SilentlyContinue) { $py = 'py' }
-  elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $py = 'python3' }
-  elseif (Get-Command python -ErrorAction SilentlyContinue) { $py = 'python' }
-  else { Fail '需要本机 Python 调用 nqd_offline_v2_lib.py（仅作打包工具）' }
+  $py = Get-NqdPythonTool
 
   Write-Step '排除业务库/PDF/凭据，并规范 Linux 文本为 LF、UTF-8 无 BOM'
-  & $py $lib filter-stage $stage
-  if ($LASTEXITCODE -ne 0) { Fail 'filter-stage 失败' }
-  & $py $lib normalize-lf $stage
-  if ($LASTEXITCODE -ne 0) { Fail 'normalize-lf 失败' }
+  $toolOut = ''
+  $toolExit = 0
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'filter-stage', $stage) -FailMessage 'filter-stage 失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'normalize-lf', $stage) -FailMessage 'normalize-lf 失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
 
   $meta = [ordered]@{
     name            = 'nuclear-quality-dashboard'
@@ -477,17 +439,13 @@ function New-ReleasePackageV2 {
   }
   $metaJson = $meta | ConvertTo-Json -Depth 5
   $metaPath = Join-Path $stage 'META.json'
-  # UTF-8 no BOM for Linux-consumed JSON
   $utf8NoBom = New-Object System.Text.UTF8Encoding $false
   [System.IO.File]::WriteAllText($metaPath, ($metaJson -replace "`r`n", "`n" -replace "`r", "`n"), $utf8NoBom)
 
   Write-Step 'META 写入后再规范一次 LF，并生成 SHA-256 / 做打包前检查'
-  & $py $lib normalize-lf $stage
-  if ($LASTEXITCODE -ne 0) { Fail 'normalize-lf(after META) 失败' }
-  & $py $lib write-manifest $stage
-  if ($LASTEXITCODE -ne 0) { Fail 'write-manifest 失败' }
-  & $py $lib verify-stage $stage
-  if ($LASTEXITCODE -ne 0) { Fail '打包前完整性检查失败' }
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'normalize-lf', $stage) -FailMessage 'normalize-lf(after META) 失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'write-manifest', $stage) -FailMessage 'write-manifest 失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'verify-stage', $stage) -FailMessage '打包前完整性检查失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
 
   $tgz = Join-Path $OutRoot "$name.tgz"
   if (Test-Path -LiteralPath $tgz) { Remove-Item -LiteralPath $tgz -Force }
@@ -496,21 +454,16 @@ function New-ReleasePackageV2 {
   Push-Location $OutRoot
   try {
     & tar -czf $tgz $name
-    if ($LASTEXITCODE -ne 0) { Fail 'tar 打包失败' }
+    $tarExit = $LASTEXITCODE
+    if ($tarExit -ne 0) { Fail "tar 打包失败（exit=$tarExit）" }
   } finally {
     Pop-Location
   }
 
   Write-Step '归档后完整性检查（含脚本真实字节）'
-  & $py $lib verify-archive $tgz $name
-  if ($LASTEXITCODE -ne 0) { Fail '归档后完整性检查失败' }
+  Invoke-NqdNative -FilePath $py -ArgumentList @($lib, 'verify-archive', $tgz, $name) -FailMessage '归档后完整性检查失败' -EchoStdoutToHost -StdoutText ([ref]$toolOut) -ExitCode ([ref]$toolExit)
 
-  return [pscustomobject]@{
-    StageDir    = $stage
-    PackagePath = $tgz
-    PackageName = "$name.tgz"
-    ReleaseName = $name
-  }
+  return (New-NqdReleasePackageResult -StageDir $stage -PackagePath $tgz -PackageName "$name.tgz" -ReleaseName $name)
 }
 
 function Publish-And-DeployV2 {
@@ -543,7 +496,6 @@ function Publish-And-DeployV2 {
   Write-Host '远程步骤支持交互式 SSH/sudo 密码；不使用 BatchMode，不在配置中保存密码。' -ForegroundColor Yellow
   Write-Host '上传区在 /home/zns/nqd-deploy；不会 chmod/chown 生产 /srv/nuclear-quality-dashboard。' -ForegroundColor Yellow
 
-  # Workspace owned by zns — no production permission changes.
   Write-Step "确保远端核电工作区存在：$RemoteDeployRoot"
   $sshMk = @()
   if ($RequestTty) { $sshMk += '-tt' }
@@ -628,7 +580,6 @@ if ((Split-Path -Leaf $NqdWorkRoot) -cne 'NQD-Deploy') {
 
 $libForConfig = Join-Path $repoFromScript 'deploy\nqd_offline_v2_lib.py'
 if (-not (Test-Path -LiteralPath $libForConfig)) {
-  # After Ensure-Repo later we also have RepoPath; for config migrate need lib now from script tree or work copy.
   $libForConfig = Join-Path (Join-Path $NqdWorkRoot $NqdRepoDirName) 'deploy\nqd_offline_v2_lib.py'
 }
 if (-not (Test-Path -LiteralPath $libForConfig)) { Fail "缺少 nqd_offline_v2_lib.py，无法做 V2 配置兼容" }
@@ -638,6 +589,9 @@ if (Get-Variable -Name NqdRemotePackageDir -ErrorAction SilentlyContinue) {
   $currentInbox = [string]$NqdRemotePackageDir
 }
 $remotePaths = Ensure-NqdV2RemoteInboxConfig -ConfigPath $ConfigPath -LibPath $libForConfig -SshUser $NqdSshUser -CurrentValue $currentInbox
+if ($null -eq $remotePaths -or [string]::IsNullOrWhiteSpace([string]$remotePaths.Inbox)) {
+  Fail 'Ensure-NqdV2RemoteInboxConfig 未返回唯一路径对象（Inbox 缺失）'
+}
 $NqdRemotePackageDir = [string]$remotePaths.Inbox
 $NqdRemoteDeployRoot = [string]$remotePaths.DeployRoot
 if (-not (Get-Variable -Name NqdSshExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdSshExe)) { $NqdSshExe = 'ssh' }
@@ -670,7 +624,9 @@ $probeLib = Join-Path $RepoPath 'deploy\nqd_offline_v2_lib.py'
 $reqForProbe = Join-Path $RepoPath 'dashboard_api\requirements.txt'
 $script:NqdProbeSummary = $null
 if (-not $PackageOnly) {
-  $script:NqdProbeSummary = Invoke-RemoteProbe `
+  # Do NOT assign Invoke-RemoteProbe — interactive SSH must not be captured.
+  $probeSummary = $null
+  Invoke-RemoteProbe `
     -SshExe $NqdSshExe `
     -ScpExe $NqdScpExe `
     -SshHost $NqdSshHost `
@@ -684,8 +640,10 @@ if (-not $PackageOnly) {
     -LocalResultPath $probeFile `
     -ExpectedPythonPrefix $NqdPythonVersion `
     -ConfigPlatform $NqdPipPlatform `
-    -RequirementsPath $reqForProbe
-  # Structured probe JSON drives version/arch for subsequent wheel prep (not SSH-text regex).
+    -RequirementsPath $reqForProbe `
+    -Result ([ref]$probeSummary)
+  if ($null -eq $probeSummary) { Fail '探测结果未通过 -Result 返回' }
+  $script:NqdProbeSummary = $probeSummary
   $NqdPythonVersion = [string]$script:NqdProbeSummary.python_version
   $NqdPipPlatform = [string]$script:NqdProbeSummary.pip_platform
   $decisionsPath = Join-Path $logsRoot 'server-probe-decisions.json'
@@ -698,8 +656,12 @@ if (-not $PackageOnly) {
 
 Build-FrontendV2 -Repo $RepoPath
 $wheelDir = Prepare-WheelsInWsl -Repo $RepoPath -WorkRoot $NqdWorkRoot -Distro $NqdWslDistro -WslPython $NqdWslPython -WslVenv $NqdWslVenvDir -Platform $NqdPipPlatform -Abi $NqdPipAbi -PythonVersion $NqdPythonVersion
+if ([string]::IsNullOrWhiteSpace([string]$wheelDir)) { Fail 'Prepare-WheelsInWsl 未返回唯一 wheel 路径' }
 $depsReport = Join-Path $NqdWorkRoot 'logs\deps-report.json'
 $built = New-ReleasePackageV2 -Repo $RepoPath -OutRoot $packagesRoot -FullSha $FullSha -ShortSha $ShortSha -PythonVersion $NqdPythonVersion -Platform $NqdPipPlatform -WheelDir $wheelDir -DepsReport $depsReport -ProbeDecisions $script:NqdProbeSummary
+if ($null -eq $built -or [string]::IsNullOrWhiteSpace([string]$built.PackagePath)) {
+  Fail 'New-ReleasePackageV2 未返回唯一发布包对象'
+}
 
 Write-Host ""
 Write-Host "V2 发布包：$($built.PackagePath)" -ForegroundColor Green
