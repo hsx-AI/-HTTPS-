@@ -331,10 +331,20 @@ def write_json_file(path: Path, payload: object, *, indent: int | None = 2) -> N
     path.write_text(text, encoding='utf-8')
 
 
+def cli_json_path(path: Path | str) -> str:
+    """Convert Path to str at the CLI JSON boundary. Reject other types (no default=str)."""
+    if isinstance(path, Path):
+        return str(path)
+    if isinstance(path, str):
+        return path
+    raise TypeError(f'CLI JSON path field requires Path or str, got {type(path).__name__}')
+
+
 def emit_cli_json(payload: object, *, indent: int | None = None) -> None:
     """Emit machine JSON on stdout as ASCII-only (\\uXXXX) for GBK/cp936 consoles.
 
     PowerShell ConvertFrom-Json restores real Unicode. Disk JSON must use write_json_file / utf-8.
+    Does not use default=str — callers must convert Path via cli_json_path first.
     """
     kwargs: dict = {'ensure_ascii': True}
     if indent is not None:
@@ -778,7 +788,7 @@ def cmd_normalize_lf(args: argparse.Namespace) -> int:
 
 def cmd_manifest(args: argparse.Namespace) -> int:
     out = write_sha256sums(Path(args.stage), args.name)
-    emit_cli_json({'path': out})
+    emit_cli_json({'path': cli_json_path(out)})
     return 0
 
 
@@ -809,7 +819,8 @@ def cmd_compare_reqs(args: argparse.Namespace) -> int:
 
 
 def cmd_backup_sqlite(args: argparse.Namespace) -> int:
-    emit_cli_json({'path': backup_sqlite(Path(args.source), Path(args.destination))})
+    out = backup_sqlite(Path(args.source), Path(args.destination))
+    emit_cli_json({'path': cli_json_path(out)})
     return 0
 
 
@@ -828,7 +839,7 @@ def cmd_safe_rmtree(args: argparse.Namespace) -> int:
 def cmd_write_lf_copy(args: argparse.Namespace) -> int:
     roots = args.root or None
     out = write_lf_copy(Path(args.source), Path(args.destination), roots)
-    emit_cli_json({'path': out})
+    emit_cli_json({'path': cli_json_path(out)})
     return 0
 
 
@@ -836,12 +847,12 @@ def cmd_resolve_remote_inbox(args: argparse.Namespace) -> int:
     path, migrate, reason = resolve_v2_remote_package_dir(args.current, ssh_user=args.ssh_user)
     paths = nuclear_remote_workspace_paths(args.ssh_user)
     emit_cli_json({
-        'path': path,
+        'path': cli_json_path(path),
         'migrate': migrate,
         'reason': reason,
-        'deploy_root': paths['root'],
-        'scripts': paths['scripts'],
-        'probes': paths['probes'],
+        'deploy_root': cli_json_path(paths['root']),
+        'scripts': cli_json_path(paths['scripts']),
+        'probes': cli_json_path(paths['probes']),
     })
     return 0
 
@@ -870,15 +881,15 @@ def cmd_migrate_remote_inbox_config(args: argparse.Namespace) -> int:
                 src.write_text(updated, encoding='utf-8')
             emit_cli_json({
                 'changed': True,
-                'backup': str(backup),
-                'path': args.new_value or paths['inbox'],
-                'deploy_root': paths['root'],
+                'backup': cli_json_path(backup),
+                'path': cli_json_path(args.new_value or paths['inbox']),
+                'deploy_root': cli_json_path(paths['root']),
             })
         else:
             emit_cli_json({
                 'changed': False,
-                'path': args.new_value or paths['inbox'],
-                'deploy_root': paths['root'],
+                'path': cli_json_path(args.new_value or paths['inbox']),
+                'deploy_root': cli_json_path(paths['root']),
             })
     else:
         # Dry-run prints config body as UTF-8 bytes (not the machine-JSON channel).

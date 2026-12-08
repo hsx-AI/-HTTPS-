@@ -136,6 +136,71 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
 
 
+class CliSubprocessPathJsonTests(unittest.TestCase):
+    """Real CLI subprocesses: Path must be str at JSON boundary (repro on PosixPath/Mac)."""
+
+    def _run_cli(self, *argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(ROOT / 'deploy' / 'nqd_offline_v2_lib.py'), *argv],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+
+    def test_write_lf_copy_cli_json_path_string_and_preserves_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / '核电 工作区' / 'lf copy'
+            base.mkdir(parents=True)
+            src = base / 'nqd-env-probe-v2.sh'
+            dst = base / 'out' / 'nqd-env-probe-v2.sh'
+            src.write_bytes(b'\xef\xbb\xbf#!/usr/bin/env bash\r\necho probe\r\n')
+            before = src.read_bytes()
+            # Demonstrate the original failure mode on this platform's Path type.
+            with self.assertRaises(TypeError):
+                json.dumps({'path': dst})
+            self.assertEqual(str(dst), lib.cli_json_path(dst))
+
+            proc = self._run_cli(
+                'write-lf-copy',
+                str(src),
+                str(dst),
+                '--root',
+                str(base),
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIsInstance(payload.get('path'), str)
+            self.assertEqual(str(dst), payload['path'])
+            self.assertTrue(dst.is_file())
+            raw = dst.read_bytes()
+            self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
+            self.assertNotIn(b'\r', raw)
+            self.assertTrue(raw.startswith(b'#!/usr/bin/env bash\n'))
+            self.assertEqual(before, src.read_bytes())
+            proc.stdout.encode('ascii')  # ensure_ascii machine JSON
+
+    def test_write_manifest_cli_json_path_and_verifiable_sums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / '核电 发布' / 'stage dir'
+            _minimal_stage(stage)
+            sums_name = 'SHA256SUMS'
+            proc = self._run_cli('write-manifest', str(stage), '--name', sums_name)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIsInstance(payload.get('path'), str)
+            sums_path = Path(payload['path'])
+            self.assertEqual(stage / sums_name, sums_path)
+            self.assertTrue(sums_path.is_file())
+            self.assertGreater(sums_path.stat().st_size, 0)
+            lib.verify_sha256sums(stage, sums_name)
+            proc.stdout.encode('ascii')
+
+    def test_cli_json_path_rejects_non_path_types(self):
+        with self.assertRaises(TypeError):
+            lib.cli_json_path(123)  # type: ignore[arg-type]
+
+
 class EncodingAndCliJsonTests(unittest.TestCase):
     """UTF-8 BOM requirements + ASCII-safe CLI JSON under GBK stdout."""
 
