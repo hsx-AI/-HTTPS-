@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Build an offline nuclear-quality-dashboard release on Windows and optionally push it to Ubuntu.
@@ -162,6 +162,184 @@ function Download-LinuxWheels {
   Write-Host "已下载 $count 个离线包文件"
 }
 
+function Get-RelativePathFromRoot {
+  param([string]$Root, [string]$FullPath)
+  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $full = [System.IO.Path]::GetFullPath($FullPath)
+  if ($full.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $full.Substring($rootFull.Length).TrimStart('\', '/')
+  }
+  return $full
+}
+
+function Test-IsForbiddenReleaseFile {
+  param(
+    [Parameter(Mandatory = $true)][System.IO.FileInfo]$File,
+    [Parameter(Mandatory = $true)][string]$StageRoot
+  )
+  # Explicit path/name rules only. Do NOT use Get-ChildItem -Include wildcards:
+  # on Windows PowerShell 5.1 they can match every file under -LiteralPath and wipe the stage.
+
+  $rel = (Get-RelativePathFromRoot -Root $StageRoot -FullPath $File.FullName) -replace '/', '\'
+  $name = $File.Name
+  $nameLower = $name.ToLowerInvariant()
+  $ext = $File.Extension.ToLowerInvariant()
+
+  $segments = $rel.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+  foreach ($segment in $segments) {
+    if ($segment -eq 'data') { return $true }
+  }
+
+  if ($ext -in @('.db', '.sqlite', '.sqlite3', '.pdf')) { return $true }
+  if ($nameLower -match '\.(db-wal|db-shm|sqlite3?-wal|sqlite3?-shm)$') { return $true }
+
+  if ($nameLower -eq '.env' -or $nameLower.EndsWith('.env')) { return $true }
+
+  $blockedExact = @(
+    'atrust_config.json',
+    'ecs_login_config.json',
+    'sms_relay_config.json',
+    'lan_sync_config.json',
+    'scheduler_config.json',
+    'ecs_session_cookies.txt',
+    'credentials.json',
+    'atrust_current.png'
+  )
+  foreach ($blocked in $blockedExact) {
+    if ($nameLower -eq $blocked.ToLowerInvariant()) { return $true }
+  }
+
+  # Secret-like basenames only (not broad substring filters that can hit source/wheels).
+  if ($nameLower -match '(^|.*[._-])(password|passwd|secret|token)([._-].*|$)') {
+    if ($nameLower -match 'example') { return $false }
+    return $true
+  }
+
+  return $false
+}
+
+function Remove-ForbiddenReleaseFiles {
+  param([Parameter(Mandatory = $true)][string]$StageRoot)
+
+  foreach ($dirName in @('data', '.venv', 'node_modules')) {
+    $badDir = Join-Path $StageRoot $dirName
+    if (Test-Path -LiteralPath $badDir) {
+      Remove-Item -LiteralPath $badDir -Recurse -Force
+      Write-Warning "已从发布包移除目录：$dirName"
+    }
+  }
+
+  Get-ChildItem -LiteralPath $StageRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
+    Where-Object { Test-IsForbiddenReleaseFile -File $_ -StageRoot $StageRoot } |
+    ForEach-Object {
+      Write-Warning "已从发布包移除业务/凭据文件：$($_.FullName)"
+      Remove-Item -LiteralPath $_.FullName -Force
+    }
+}
+
+function Assert-ReleaseStageComplete {
+  param(
+    [Parameter(Mandatory = $true)][string]$StageRoot,
+    [Parameter(Mandatory = $true)][string]$Context
+  )
+
+  $required = @(
+    'META.json',
+    'dashboard_api\main.py',
+    'dashboard_api\requirements.txt',
+    'dashboard_api\migrations.py',
+    'nuclear-quality-dashboard\dist\index.html',
+    'deploy\update-linux-offline.sh',
+    'deploy\nuclear-quality-dashboard-api.service',
+    'deploy\nuclear-quality-dashboard.nginx.conf'
+  )
+  foreach ($rel in $required) {
+    $path = Join-Path $StageRoot $rel
+    if (-not (Test-Path -LiteralPath $path)) {
+      Fail "$Context：缺少关键文件 $rel"
+    }
+    if ((Get-Item -LiteralPath $path).Length -le 0 -and $rel -ne 'META.json') {
+      Fail "$Context：关键文件为空 $rel"
+    }
+  }
+
+  $indexPath = Join-Path $StageRoot 'nuclear-quality-dashboard\dist\index.html'
+  $indexText = Get-Content -LiteralPath $indexPath -Raw -ErrorAction Stop
+  if ($indexText -notmatch 'id=["'']app["'']') {
+    Fail "$Context：dist/index.html 缺少 id=app"
+  }
+  $assetMatches = [regex]::Matches($indexText, '(?:src|href)=["'']([^"'']+)["'']')
+  foreach ($match in $assetMatches) {
+    $asset = $match.Groups[1].Value
+    if ([string]::IsNullOrWhiteSpace($asset)) { continue }
+    if ($asset.StartsWith('http://') -or $asset.StartsWith('https://') -or $asset.StartsWith('data:') -or $asset.StartsWith('#')) {
+      continue
+    }
+    $assetRel = ($asset -replace '/', '\').TrimStart('\')
+    $assetPath = Join-Path (Join-Path $StageRoot 'nuclear-quality-dashboard\dist') $assetRel
+    if (-not (Test-Path -LiteralPath $assetPath)) {
+      Fail "$Context：index.html 引用资源缺失 $asset"
+    }
+  }
+
+  $wheelDir = Join-Path $StageRoot 'python-wheels'
+  if (-not (Test-Path -LiteralPath $wheelDir)) {
+    Fail "$Context：缺少 python-wheels 目录"
+  }
+  $wheels = @(Get-ChildItem -LiteralPath $wheelDir -File -Filter '*.whl' -ErrorAction SilentlyContinue)
+  if ($wheels.Count -lt 1) {
+    Fail "$Context：python-wheels 中没有 .whl 离线依赖"
+  }
+
+  # Guard against the old wildcard wipe: core artifacts must still exist after filtering.
+  $mustSurvive = @(
+    (Join-Path $StageRoot 'dashboard_api\main.py'),
+    (Join-Path $StageRoot 'dashboard_api\requirements.txt'),
+    (Join-Path $StageRoot 'nuclear-quality-dashboard\dist\index.html')
+  )
+  foreach ($path in $mustSurvive) {
+    if (-not (Test-Path -LiteralPath $path)) {
+      Fail "$Context：过滤后关键程序文件丢失 $path"
+    }
+  }
+}
+
+function Assert-ReleaseArchiveComplete {
+  param(
+    [Parameter(Mandatory = $true)][string]$PackagePath,
+    [Parameter(Mandatory = $true)][string]$ReleaseName
+  )
+
+  Require-Command tar
+  $listing = & tar -tzf $PackagePath
+  if ($LASTEXITCODE -ne 0) { Fail '归档后无法列出包内容（tar -tzf 失败）' }
+  $normalized = @($listing | ForEach-Object { ($_ -replace '\\', '/').TrimEnd('/') })
+
+  $required = @(
+    "$ReleaseName/META.json",
+    "$ReleaseName/dashboard_api/main.py",
+    "$ReleaseName/dashboard_api/requirements.txt",
+    "$ReleaseName/dashboard_api/migrations.py",
+    "$ReleaseName/nuclear-quality-dashboard/dist/index.html",
+    "$ReleaseName/deploy/update-linux-offline.sh",
+    "$ReleaseName/deploy/nuclear-quality-dashboard-api.service",
+    "$ReleaseName/deploy/nuclear-quality-dashboard.nginx.conf"
+  )
+  foreach ($rel in $required) {
+    if ($normalized -notcontains ($rel -replace '\\', '/')) {
+      Fail "归档后缺少关键文件：$rel"
+    }
+  }
+
+  $hasWheel = $false
+  foreach ($entry in $normalized) {
+    if ($entry -like "$ReleaseName/python-wheels/*.whl") { $hasWheel = $true; break }
+  }
+  if (-not $hasWheel) {
+    Fail '归档后 python-wheels 中没有 .whl'
+  }
+}
+
 function New-ReleasePackage {
   param(
     [string]$Repo,
@@ -184,7 +362,7 @@ function New-ReleasePackage {
   New-Item -ItemType Directory -Force -Path (Join-Path $stage 'deploy') | Out-Null
 
   Copy-Item -Recurse -Force (Join-Path $Repo 'dashboard_api') (Join-Path $stage 'dashboard_api')
-  Get-ChildItem -LiteralPath (Join-Path $stage 'dashboard_api') -Recurse -Directory -Filter '__pycache__' |
+  Get-ChildItem -LiteralPath (Join-Path $stage 'dashboard_api') -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
   Copy-Item -Recurse -Force (Join-Path $Repo 'nuclear-quality-dashboard\dist') (Join-Path $stage 'nuclear-quality-dashboard\dist')
@@ -204,25 +382,11 @@ function New-ReleasePackage {
       Copy-Item -Force $src (Join-Path $stage "deploy\$file")
     }
   }
-  if (-not (Test-Path -LiteralPath (Join-Path $stage 'deploy\update-linux-offline.sh'))) {
-    Fail '发布包缺少 update-linux-offline.sh'
-  }
 
   Copy-Item -Recurse -Force $WheelDir (Join-Path $stage 'python-wheels')
 
-  # Hard guarantee: never package local business data or env secrets.
-  foreach ($forbidden in @('data', '.venv', 'node_modules', '.env')) {
-    $bad = Join-Path $stage $forbidden
-    if (Test-Path -LiteralPath $bad) {
-      Remove-Item -LiteralPath $bad -Recurse -Force
-      Write-Warning "已从发布包移除 $forbidden"
-    }
-  }
-  Get-ChildItem -LiteralPath $stage -Recurse -File -Include *.db,*.sqlite,*.sqlite3,*.env,*token*,*password* -ErrorAction SilentlyContinue |
-    ForEach-Object {
-      Write-Warning "已从发布包移除可疑文件：$($_.FullName)"
-      Remove-Item -LiteralPath $_.FullName -Force
-    }
+  Write-Step '按路径/文件名排除业务库、PDF 与凭据'
+  Remove-ForbiddenReleaseFiles -StageRoot $stage
 
   $meta = [ordered]@{
     name           = 'nuclear-quality-dashboard'
@@ -238,11 +402,13 @@ function New-ReleasePackage {
   $metaPath = Join-Path $stage 'META.json'
   $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
 
+  Write-Step '打包前完整性检查'
+  Assert-ReleaseStageComplete -StageRoot $stage -Context '打包前'
+
   $tgz = Join-Path $OutRoot "$name.tgz"
   if (Test-Path -LiteralPath $tgz) { Remove-Item -LiteralPath $tgz -Force }
 
   Write-Step "打包 $tgz"
-  # Prefer tar (Windows 10+); package top-level folder for clearer extract layout.
   Require-Command tar
   Push-Location $OutRoot
   try {
@@ -251,6 +417,9 @@ function New-ReleasePackage {
   } finally {
     Pop-Location
   }
+
+  Write-Step '归档后完整性检查'
+  Assert-ReleaseArchiveComplete -PackagePath $tgz -ReleaseName $name
 
   return [pscustomobject]@{
     StageDir    = $stage

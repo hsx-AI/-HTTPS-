@@ -1,6 +1,7 @@
-# Copy to a machine-local path outside the git repo, for example:
+﻿# Copy to a machine-local path outside the git repo, for example:
 #   D:\NQD-Deploy\offline-windows.conf.ps1
 # Do NOT put SSH passwords, sudo passwords, tokens, or private keys in this file or in the release package.
+# Keep this file UTF-8 with BOM so Windows PowerShell 5.1 can parse non-ASCII comments reliably.
 
 # Separate work root from the AI bid-evaluation deploy directory.
 $NqdWorkRoot = 'D:\NQD-Deploy'

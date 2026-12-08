@@ -148,8 +148,8 @@ fi
 
 step='准备后端离线虚拟环境'
 chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$stage"
+# Use ensurepip's bundled pip only. Never upgrade pip from the internet during offline apply.
 runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$stage/venv"
-runuser -u "$DEPLOY_SERVICE_USER" -- "$stage/venv/bin/python" -m pip install --upgrade pip
 runuser -u "$DEPLOY_SERVICE_USER" -- "$stage/venv/bin/python" -m pip install --no-index --find-links="$stage/python-wheels" -r "$stage/dashboard_api/requirements.txt"
 runuser -u "$DEPLOY_SERVICE_USER" -- "$stage/venv/bin/python" -m pip check
 runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$stage" "$stage/venv/bin/python" -c 'import pdfplumber; from dashboard_api.main import app'

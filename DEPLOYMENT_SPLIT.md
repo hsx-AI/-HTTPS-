@@ -45,7 +45,7 @@ Copy-Item .\nuclear-quality-dashboard-src\deploy\offline-windows.conf.example.ps
 D:\NQD-Deploy\nuclear-quality-dashboard-src\deploy\deploy-nqd-windows.ps1 -ConfigPath D:\NQD-Deploy\offline-windows.conf.ps1
 ```
 
-该命令会：fetch 选定提交 → `npm ci` / `npm run build` → 按 Python **3.12** 下载 `manylinux` 轮子 → 生成 `D:\NQD-Deploy\packages\nqd-release-*.tgz`（含程序、`dist`、迁移相关代码、离线依赖与部署模板；**不含** `data/` 与凭据）→ SCP 上传 → SSH 调用 `update-linux-offline.sh` 做检查、备份、迁移、发布、重启与验收。
+该命令会：fetch 选定提交 → `npm ci` / `npm run build` → 按 Python **3.12** 下载 `manylinux` 轮子 → 生成 `D:\NQD-Deploy\packages\nqd-release-*.tgz`（含程序、`dist`、迁移相关代码、离线依赖与部署模板；**不含** `data/` 与凭据）→ 打包前/归档后做关键文件完整性检查 → SCP 上传 → SSH 调用 `update-linux-offline.sh` 做检查、备份、迁移、发布、重启与验收。仓库中的 `deploy/*.ps1` 使用 **UTF-8 BOM**，以便 Windows PowerShell 5.1 直接运行；Ubuntu 应用阶段只用包内轮子（`--no-index`），不再执行联网的 `pip install --upgrade pip`。
 
 仅打包不上传时加 `-PackageOnly`。服务器侧也可手工执行：
 
