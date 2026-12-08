@@ -7,6 +7,7 @@ Does not talk to the network and never prints secret values from env files.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -18,6 +19,10 @@ import tarfile
 from contextlib import closing
 from pathlib import Path
 from typing import Iterable
+
+# Nuclear V2 upload inbox on Ubuntu. Old V1 configs may still say /tmp.
+NQD_V2_REMOTE_INBOX = '/srv/nuclear-quality-dashboard/deploy-inbox'
+NQD_V2_DEPLOY_ROOT = '/srv/nuclear-quality-dashboard'
 
 TEXT_LF_SUFFIXES = {
     '.sh', '.py', '.service', '.conf', '.example', '.txt', '.json', '.md', '.yml', '.yaml', '.toml', '.ini',
@@ -445,6 +450,111 @@ def build_entry_forward_params(
     return params
 
 
+def nuclear_server_probe_script() -> str:
+    """Read-only probe for nuclear Python + venv freeze. No env/credential dumps."""
+    return """set -euo pipefail
+python_bin=/usr/bin/python3
+if [[ -x /usr/bin/python3 ]]; then
+  python_bin=/usr/bin/python3
+fi
+"$python_bin" - <<'PY'
+import json, platform, sys
+print(json.dumps({
+  "python": "%d.%d.%d" % sys.version_info[:3],
+  "executable": sys.executable,
+  "machine": platform.machine(),
+}, ensure_ascii=False))
+PY
+echo '---PIP---'
+if [[ -x /srv/nuclear-quality-dashboard/venv/bin/python ]]; then
+  /srv/nuclear-quality-dashboard/venv/bin/python -m pip list --format=freeze
+else
+  echo 'NQD_VENV_MISSING'
+  exit 2
+fi
+"""
+
+
+def to_lf_text(text: str) -> str:
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+_SSH_ENCODED_PREFIX = (
+    "/usr/bin/python3 -c "
+    "'import base64,os,sys; os.execv(\"/bin/bash\",[\"bash\",\"-c\",base64.b64decode(sys.argv[1]).decode()])' "
+)
+
+
+def build_ssh_encoded_bash_command(script: str) -> str:
+    """Build a single ssh remote argv: base64 LF script decoded by python3 then exec bash -c.
+
+    Avoids bash -s stdin, nested script quoting, and GNU/BSD `base64 -d` differences.
+    The returned string is ONE remote command argument; ssh must not split it further.
+    `os.execv` preserves the probe script exit code (e.g. 2 when venv is missing).
+    """
+    lf = to_lf_text(script)
+    if not lf.endswith('\n'):
+        lf += '\n'
+    b64 = base64.b64encode(lf.encode('utf-8')).decode('ascii')
+    if any(ch.isspace() for ch in b64):
+        raise SystemExit('base64 payload unexpectedly contains whitespace')
+    return _SSH_ENCODED_PREFIX + b64
+
+
+def decode_ssh_encoded_bash_command(command: str) -> str:
+    """Test helper: recover script text that the remote python3+bash command would run."""
+    text = command.strip()
+    if not text.startswith(_SSH_ENCODED_PREFIX):
+        raise SystemExit(f'unexpected encoded ssh command form: {command!r}')
+    b64 = text[len(_SSH_ENCODED_PREFIX):].strip()
+    if not re.fullmatch(r'[A-Za-z0-9+/=]+', b64):
+        raise SystemExit(f'unexpected base64 payload in ssh command: {b64!r}')
+    return base64.b64decode(b64).decode('utf-8')
+
+
+def resolve_v2_remote_package_dir(current: str | None) -> tuple[str, bool, str]:
+    """Return (path, needs_compat_migration, reason). Never allows arbitrary dirs."""
+    value = (current or '').strip()
+    if not value:
+        return NQD_V2_REMOTE_INBOX, True, 'missing NqdRemotePackageDir; use V2 deploy-inbox'
+    if value in {'/tmp', '/tmp/'}:
+        return NQD_V2_REMOTE_INBOX, True, 'legacy V1 /tmp is not a nuclear V2 inbox'
+    if value == NQD_V2_REMOTE_INBOX:
+        return value, False, 'already V2 inbox'
+    raise SystemExit(
+        f'NqdRemotePackageDir must be {NQD_V2_REMOTE_INBOX} for V2; refusing {value!r} '
+        f'(remote path checks stay strict; will not accept arbitrary directories)'
+    )
+
+
+def migrate_nqd_remote_package_dir_config_text(text: str, new_value: str = NQD_V2_REMOTE_INBOX) -> tuple[str, bool]:
+    """Replace only $NqdRemotePackageDir assignments. Preserve other settings and BOM-less body."""
+    body = text
+    bom = ''
+    if body.startswith('\ufeff'):
+        bom = '\ufeff'
+        body = body[1:]
+    pattern = re.compile(
+        r"(?m)^(?P<prefix>\s*\$NqdRemotePackageDir\s*=\s*)(?P<q>['\"])(?P<val>.*?)(?P=q)(?P<suffix>\s*(?:#.*)?)?\s*$"
+    )
+    found = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal found
+        found = True
+        suffix = match.group('suffix') or ''
+        return f"{match.group('prefix')}'{new_value}'{suffix}"
+
+    new_body, count = pattern.subn(repl, body)
+    if count == 0:
+        # Append if missing entirely.
+        if not new_body.endswith('\n'):
+            new_body += '\n'
+        new_body += f"$NqdRemotePackageDir = '{new_value}'\n"
+        return bom + new_body, True
+    return bom + new_body, found or count > 0
+
+
 def cmd_filter(args: argparse.Namespace) -> int:
     removed = remove_forbidden(Path(args.stage))
     print(json.dumps({'removed': removed}, ensure_ascii=False))
@@ -513,6 +623,43 @@ def cmd_write_lf_copy(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_build_ssh_probe_command(args: argparse.Namespace) -> int:
+    script = nuclear_server_probe_script()
+    command = build_ssh_encoded_bash_command(script)
+    if args.verify:
+        decoded = decode_ssh_encoded_bash_command(command)
+        expected = to_lf_text(script)
+        if not expected.endswith('\n'):
+            expected += '\n'
+        if to_lf_text(decoded) != expected:
+            raise SystemExit('probe command round-trip mismatch')
+    print(command)
+    return 0
+
+
+def cmd_resolve_remote_inbox(args: argparse.Namespace) -> int:
+    path, migrate, reason = resolve_v2_remote_package_dir(args.current)
+    print(json.dumps({'path': path, 'migrate': migrate, 'reason': reason}, ensure_ascii=False))
+    return 0
+
+
+def cmd_migrate_remote_inbox_config(args: argparse.Namespace) -> int:
+    src = Path(args.config)
+    original = src.read_text(encoding='utf-8')
+    updated, changed = migrate_nqd_remote_package_dir_config_text(original, args.new_value)
+    if args.write:
+        if changed and updated != original:
+            backup = Path(args.backup) if args.backup else src.with_suffix(src.suffix + '.v2-compat-bak')
+            backup.write_text(original, encoding='utf-8')
+            src.write_text(updated, encoding='utf-8')
+            print(json.dumps({'changed': True, 'backup': str(backup), 'path': args.new_value}, ensure_ascii=False))
+        else:
+            print(json.dumps({'changed': False, 'path': args.new_value}, ensure_ascii=False))
+    else:
+        print(updated, end='')
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='NQD offline deploy V2 helpers')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -571,6 +718,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('destination')
     p.add_argument('--root', action='append', default=[])
     p.set_defaults(func=cmd_write_lf_copy)
+
+    p = sub.add_parser('build-ssh-probe-command')
+    p.add_argument('--verify', action='store_true')
+    p.set_defaults(func=cmd_build_ssh_probe_command)
+
+    p = sub.add_parser('resolve-remote-inbox')
+    p.add_argument('--current', default='')
+    p.set_defaults(func=cmd_resolve_remote_inbox)
+
+    p = sub.add_parser('migrate-remote-inbox-config')
+    p.add_argument('config')
+    p.add_argument('--new-value', default=NQD_V2_REMOTE_INBOX)
+    p.add_argument('--write', action='store_true')
+    p.add_argument('--backup', default='')
+    p.set_defaults(func=cmd_migrate_remote_inbox_config)
     return parser
 
 

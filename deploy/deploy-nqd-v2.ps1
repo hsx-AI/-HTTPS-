@@ -124,42 +124,90 @@ function Ensure-RepoV2 {
   Write-Host "本次发布提交：$script:FullSha"
 }
 
-function Invoke-RemoteProbe {
-  param([string]$SshExe, [string]$Target, [string[]]$ExtraArgs, [bool]$RequestTty, [string]$OutFile)
+function Get-NqdPythonTool {
+  foreach ($candidate in @('py', 'python', 'python3')) {
+    if (Get-Command $candidate -ErrorAction SilentlyContinue) { return $candidate }
+  }
+  Fail '需要本机 Python 以构造 SSH 探测命令 / 配置兼容（不用于服务器运行）'
+}
 
-  Write-Step 'SSH 查询服务器 Python 与正式 venv pip list（不读取环境文件全文）'
+function Invoke-RemoteProbe {
+  param(
+    [string]$SshExe,
+    [string]$Target,
+    [string[]]$ExtraArgs,
+    [bool]$RequestTty,
+    [string]$OutFile,
+    [string]$LibPath
+  )
+
+  Write-Step 'SSH 查询核电 Python 与正式 venv pip list（只读；不读环境文件/凭据）'
   Write-Host '如提示，请输入 SSH 密码（不会写入配置或日志）。' -ForegroundColor Yellow
-  $remote = @'
-set -euo pipefail
-python_bin=/usr/bin/python3
-if [[ -x /usr/bin/python3 ]]; then python_bin=/usr/bin/python3; fi
-"$python_bin" - <<'PY'
-import json, platform, sys
-print(json.dumps({
-  "python": "%d.%d.%d" % sys.version_info[:3],
-  "executable": sys.executable,
-  "machine": platform.machine(),
-}, ensure_ascii=False))
-PY
-echo '---PIP---'
-if [[ -x /srv/nuclear-quality-dashboard/venv/bin/python ]]; then
-  /srv/nuclear-quality-dashboard/venv/bin/python -m pip list --format=freeze
-else
-  echo 'NQD_VENV_MISSING'
-  exit 2
-fi
-'@
+  if (-not (Test-Path -LiteralPath $LibPath)) { Fail "缺少 $LibPath" }
+
+  $py = Get-NqdPythonTool
+  # Single remote argv: base64-decode LF probe script | bash. Not bash -s, not stdin from PS args.
+  $remoteCmd = & $py $LibPath build-ssh-probe-command --verify
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteCmd)) {
+    Fail '构造 SSH 探测命令失败'
+  }
+  $remoteCmd = ($remoteCmd | Select-Object -Last 1).ToString().Trim()
+  if ($remoteCmd -notmatch '^/usr/bin/python3 -c .+ [A-Za-z0-9+/=]+$') {
+    Fail "SSH 探测命令格式异常：$remoteCmd"
+  }
+  if ($remoteCmd -match '(?i)(password|token|secret)=') {
+    Fail 'SSH 探测命令意外包含凭据形态内容，已中止'
+  }
 
   $sshArgs = @()
   if ($RequestTty) { $sshArgs += '-tt' }
   $sshArgs += $ExtraArgs
-  $sshArgs += @($Target, "bash -s")
-  $output = & $SshExe @sshArgs $remote
-  if ($LASTEXITCODE -ne 0) { Fail 'SSH 查询服务器环境失败' }
-  $text = ($output | Out-String)
-  if ($text -match 'NQD_VENV_MISSING') { Fail '服务器正式 venv 不存在' }
+  # Exactly two trailing args for OpenSSH: destination, then ONE remote command string.
+  $sshArgs += @($Target, $remoteCmd)
+
+  $output = & $SshExe @sshArgs 2>&1
+  $probeExit = $LASTEXITCODE
+  $text = ($output | ForEach-Object { "$_" }) -join "`n"
   Set-Content -LiteralPath $OutFile -Value $text -Encoding UTF8
+
+  if ($probeExit -ne 0) {
+    Fail "SSH 查询服务器环境失败（exit=$probeExit）。探测为只读；未修改正式环境。输出已写入 $OutFile"
+  }
+  if ($text -match 'NQD_VENV_MISSING') {
+    Fail "服务器正式 venv 不存在（/srv/nuclear-quality-dashboard/venv）。输出已写入 $OutFile"
+  }
   return $text
+}
+
+function Ensure-NqdV2RemoteInboxConfig {
+  param(
+    [Parameter(Mandatory = $true)][string]$ConfigPath,
+    [Parameter(Mandatory = $true)][string]$LibPath,
+    [AllowNull()][string]$CurrentValue
+  )
+
+  $py = Get-NqdPythonTool
+  $resolveJson = & $py $LibPath resolve-remote-inbox --current "$CurrentValue"
+  if ($LASTEXITCODE -ne 0) {
+    Fail "NqdRemotePackageDir 不被 V2 接受：$CurrentValue（远端路径检查保持严格，仅允许 /srv/nuclear-quality-dashboard/deploy-inbox）"
+  }
+  $resolved = $resolveJson | ConvertFrom-Json
+  $NqdRemotePackageDir = [string]$resolved.path
+
+  if ([bool]$resolved.migrate) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $backup = "$ConfigPath.v2-compat-bak-$stamp"
+    Write-Host "兼容旧配置：NqdRemotePackageDir 从 '$CurrentValue' 迁移为 '$NqdRemotePackageDir'（$($resolved.reason)）" -ForegroundColor Yellow
+    Write-Host "将备份原配置到：$backup" -ForegroundColor Yellow
+    & $py $LibPath migrate-remote-inbox-config $ConfigPath --new-value $NqdRemotePackageDir --write --backup $backup
+    if ($LASTEXITCODE -ne 0) { Fail '写入 V2 兼容的 NqdRemotePackageDir 失败' }
+    Write-Host "已更新配置中的 NqdRemotePackageDir；主机/用户等其余项保留。" -ForegroundColor Green
+  }
+
+  if ($NqdRemotePackageDir -ne '/srv/nuclear-quality-dashboard/deploy-inbox') {
+    Fail "内部错误：V2 inbox 解析结果异常：$NqdRemotePackageDir"
+  }
+  return $NqdRemotePackageDir
 }
 
 function Build-FrontendV2([string]$Repo) {
@@ -483,13 +531,19 @@ $NqdWorkRoot = Get-NqdFullPath $NqdWorkRoot
 if ((Split-Path -Leaf $NqdWorkRoot) -cne 'NQD-Deploy') {
   Fail "NqdWorkRoot 必须是核电专用目录（叶名 NQD-Deploy），拒绝：$NqdWorkRoot"
 }
-if (-not (Get-Variable -Name NqdRemotePackageDir -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace([string]$NqdRemotePackageDir)) {
-  $NqdRemotePackageDir = '/srv/nuclear-quality-dashboard/deploy-inbox'
+
+$libForConfig = Join-Path $repoFromScript 'deploy\nqd_offline_v2_lib.py'
+if (-not (Test-Path -LiteralPath $libForConfig)) {
+  # After Ensure-Repo later we also have RepoPath; for config migrate need lib now from script tree or work copy.
+  $libForConfig = Join-Path (Join-Path $NqdWorkRoot $NqdRepoDirName) 'deploy\nqd_offline_v2_lib.py'
 }
-# Remote inbox must stay under the nuclear deploy root, not a shared/foreign path.
-if ($NqdRemotePackageDir -notmatch '^/srv/nuclear-quality-dashboard(/|$)') {
-  Fail "NqdRemotePackageDir 必须位于 /srv/nuclear-quality-dashboard 下：$NqdRemotePackageDir"
+if (-not (Test-Path -LiteralPath $libForConfig)) { Fail "缺少 nqd_offline_v2_lib.py，无法做 V2 配置兼容" }
+
+$currentInbox = ''
+if (Get-Variable -Name NqdRemotePackageDir -ErrorAction SilentlyContinue) {
+  $currentInbox = [string]$NqdRemotePackageDir
 }
+$NqdRemotePackageDir = Ensure-NqdV2RemoteInboxConfig -ConfigPath $ConfigPath -LibPath $libForConfig -CurrentValue $currentInbox
 if (-not (Get-Variable -Name NqdSshExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdSshExe)) { $NqdSshExe = 'ssh' }
 if (-not (Get-Variable -Name NqdScpExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdScpExe)) { $NqdScpExe = 'scp' }
 if (-not (Get-Variable -Name NqdCommit -ErrorAction SilentlyContinue)) { $NqdCommit = '' }
@@ -516,8 +570,15 @@ New-Item -ItemType Directory -Force -Path $logsRoot | Out-Null
 Ensure-RepoV2 -Root $NqdWorkRoot -Url $NqdRepoUrl -DirName $NqdRepoDirName -Branch $NqdBranch -WantCommit $NqdCommit -NoFetch:$SkipFetch
 
 $probeFile = Join-Path $logsRoot ("server-probe-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$probeLib = Join-Path $RepoPath 'deploy\nqd_offline_v2_lib.py'
 if (-not $PackageOnly) {
-  $probeText = Invoke-RemoteProbe -SshExe $NqdSshExe -Target "$NqdSshUser@$NqdSshHost" -ExtraArgs (Get-NqdSshExtraArgs) -RequestTty ([bool]$NqdSshRequestTty) -OutFile $probeFile
+  $probeText = Invoke-RemoteProbe `
+    -SshExe $NqdSshExe `
+    -Target "$NqdSshUser@$NqdSshHost" `
+    -ExtraArgs (Get-NqdSshExtraArgs) `
+    -RequestTty ([bool]$NqdSshRequestTty) `
+    -OutFile $probeFile `
+    -LibPath $probeLib
   if ($probeText -notmatch '"python": "3\.12') {
     Fail "服务器 Python 不是 3.12.x，探测结果已写入 $probeFile"
   }
