@@ -86,6 +86,120 @@ run_capture_rc() {
   "$@"
 }
 
+# Formal frontend publish modes for Nginx: directories 755, files 644.
+# Only the live web/dist tree — never DEPLOY_ROOT (750), data/, venv, or temp extract trees.
+# Rollback restores backup modes via cp/mv and must not call this.
+normalize_live_web_dist_modes() {
+  local dest=$1
+  local root abs
+  assert_under_deploy_root live-web-dist-modes "$dest"
+  root=$(readlink -f "$DEPLOY_ROOT")
+  abs=$(readlink -f "$dest")
+  case $abs in
+    "$root/web/dist"|"$root/web/dist"/*) ;;
+    *) fail "拒绝调整非正式前端 dist 权限：$abs" ;;
+  esac
+  [[ -d $abs ]] || fail "正式前端目录不存在：$abs"
+  "$DEPLOY_PYTHON" - "$abs" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for dirpath, _dirnames, filenames in os.walk(root):
+    os.chmod(dirpath, 0o755)
+    for name in filenames:
+        path = Path(dirpath) / name
+        if path.is_symlink():
+            continue
+        os.chmod(path, 0o644)
+print('live web/dist modes normalized to dirs=755 files=644')
+PY
+}
+
+# Publish staged dist into the stable live path. Temp extract may be 750/640 after grant;
+# never let those private modes ride in via rsync -a alone (Nginx then gets EACCES).
+publish_live_web_dist() {
+  local src=$1
+  local dest=$DEPLOY_ROOT/web/dist
+  assert_under_deploy_root publish-web-dist "$dest"
+  [[ -d $src ]] || fail "发布包缺少前端目录：$src"
+  # Prefer rsync --chmod=D755,F644 (Ubuntu rsync 3.x). Always normalize afterwards so
+  # dist root, nested dirs, index.html, JS/CSS/fonts are correct even if --chmod is ignored.
+  if rsync -a --delete --chmod=D755,F644 "$src/" "$dest/"; then
+    :
+  else
+    rsync -a --delete "$src/" "$dest/"
+  fi
+  normalize_live_web_dist_modes "$dest"
+  chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$dest"
+  chmod 755 "$dest"
+}
+
+# Fetch homepage and every local static ref (relative script/link). Fail if any asset is unreadable.
+verify_live_web_static() {
+  local base=$1
+  "$DEPLOY_PYTHON" - "$base" <<'PY'
+import re
+import sys
+import urllib.error
+import urllib.request
+from urllib.parse import urljoin, urlparse
+
+base = sys.argv[1].rstrip('/') + '/'
+try:
+    with urllib.request.urlopen(base, timeout=10) as resp:
+        status = getattr(resp, 'status', None) or resp.getcode()
+        html = resp.read().decode('utf-8', 'replace')
+except urllib.error.URLError as exc:
+    raise SystemExit(f'homepage fetch failed: {exc}') from exc
+if status != 200:
+    raise SystemExit(f'homepage HTTP {status}')
+if not re.search(r'''id=["']app["']''', html):
+    raise SystemExit('homepage missing id="app"')
+
+refs: list[str] = []
+for match in re.finditer(r'''\b(?:src|href)=["']([^"']+)["']''', html, flags=re.I):
+    ref = match.group(1).strip()
+    if not ref or ref.startswith('#') or ref.startswith('data:'):
+        continue
+    parsed = urlparse(ref)
+    if parsed.scheme in ('http', 'https') or ref.startswith('//'):
+        # Absolute remote URL — skip; only enforce packaged local assets.
+        continue
+    refs.append(ref)
+
+# Deduplicate while preserving order.
+seen: set[str] = set()
+local_refs: list[str] = []
+for ref in refs:
+    if ref in seen:
+        continue
+    seen.add(ref)
+    local_refs.append(ref)
+
+if not local_refs:
+    raise SystemExit('homepage has no local static asset references to verify')
+
+for ref in local_refs:
+    url = urljoin(base, ref)
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            code = getattr(resp, 'status', None) or resp.getcode()
+            body = resp.read(64)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f'static asset HTTP {exc.code}: {url}') from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f'static asset fetch failed: {url}: {exc}') from exc
+    if code != 200:
+        raise SystemExit(f'static asset HTTP {code}: {url}')
+    if not body:
+        raise SystemExit(f'static asset empty: {url}')
+
+print(f'web static OK homepage+{len(local_refs)} assets')
+PY
+}
+
 validate_deps_compare_json() {
   local path=$1 expected=$2
   [[ -s $path ]] || fail "依赖对比 JSON 为空或不存在：$path"
@@ -501,7 +615,8 @@ materialize_dir() {
 materialize_dir "$DEPLOY_ROOT/app/dashboard_api"
 materialize_dir "$DEPLOY_ROOT/web/dist"
 rsync -a --delete --exclude '__pycache__' "$stage/dashboard_api/" "$DEPLOY_ROOT/app/dashboard_api/"
-rsync -a --delete "$stage/nuclear-quality-dashboard/dist/" "$DEPLOY_ROOT/web/dist/"
+step='发布前端静态资源（dist 目录 755 / 文件 644，保留服务用户属主）'
+publish_live_web_dist "$stage/nuclear-quality-dashboard/dist"
 
 if [[ $venv_action == rebuild ]]; then
   step='重建正式虚拟环境到稳定路径'
@@ -513,8 +628,9 @@ if [[ $venv_action == rebuild ]]; then
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_ROOT/venv/bin/python" -m pip check
 fi
 
+# app/venv ownership only here; web/dist already owned+moded by publish_live_web_dist.
 chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" \
-  "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/web/dist" "$DEPLOY_ROOT/venv"
+  "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/venv"
 
 step='执行版本化迁移（仅清单库；不改采集快照库结构）'
 runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
@@ -539,8 +655,10 @@ for attempt in {1..20}; do
   sleep 1
 done
 (( ready )) || fail 'API 健康检查未通过或两平台 available 不为 true'
-curl --fail --silent --show-error --max-time 10 "$DEPLOY_WEB_URL" | grep -q 'id="app"' || fail '网页首页检查未通过'
+step='验收网页首页及本地静态资源'
+verify_live_web_static "$DEPLOY_WEB_URL"
 # Do not rewrite systemd/Nginx in V2; only ensure nginx config still tests clean.
+# Do not restart the shared Nginx process.
 nginx -t >/dev/null
 
 cutover=0

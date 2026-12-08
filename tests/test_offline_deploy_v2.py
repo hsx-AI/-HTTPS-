@@ -818,6 +818,13 @@ class ScriptPresenceTests(unittest.TestCase):
         self.assertIn("venv_action='rebuild'", deps_block)
         self.assertIn('on_error "$cmp_rc"', deps_block)
         self.assertNotIn('chmod /srv/nuclear-quality-dashboard', offline_v2)
+        self.assertIn('publish_live_web_dist', offline_v2)
+        self.assertIn('normalize_live_web_dist_modes', offline_v2)
+        self.assertIn('--chmod=D755,F644', offline_v2)
+        self.assertIn('verify_live_web_static', offline_v2)
+        self.assertNotRegex(offline_v2, r'rsync -a --delete "\$stage/nuclear-quality-dashboard/dist/')
+        self.assertNotRegex(offline_v2, r'chmod\s+(-R\s+)?7{3}')
+        self.assertNotRegex(offline_v2, r'chmod\s+(-R\s+)?6{3}')
 
 
 class OfflineV2BashErrtrapTests(unittest.TestCase):
@@ -847,6 +854,36 @@ class OfflineV2BashErrtrapTests(unittest.TestCase):
         self.assertIn('non-owner blocked at extract_root', proc.stdout)
         self.assertIn('service uid can reach wheel after grant', proc.stdout)
         self.assertIn('DEPLOY_ROOT stays mode 750', proc.stdout)
+
+
+class OfflineV2WebDistModeTests(unittest.TestCase):
+    """Real rsync/file-mode publish regression (not source-string-only checks)."""
+
+    SCRIPT = ROOT / 'tests' / 'test_update_linux_offline_v2_webdist_modes.sh'
+
+    def test_publish_normalizes_750_640_to_755_644_and_rollback_keeps_backup(self):
+        self.assertTrue(self.SCRIPT.is_file())
+        env = os.environ.copy()
+        env['NQD_TEST_PYTHON'] = sys.executable
+        proc = subprocess.run(
+            ['bash', str(self.SCRIPT)],
+            cwd=str(ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        detail = (proc.stdout or '') + '\n' + (proc.stderr or '')
+        self.assertEqual(0, proc.returncode, detail)
+        self.assertIn('RESULT OK', proc.stdout)
+        self.assertIn('mode 755', proc.stdout)
+        self.assertIn('mode 644', proc.stdout)
+        self.assertIn('DEPLOY_ROOT mode unchanged', proc.stdout)
+        self.assertIn('business data file untouched', proc.stdout)
+        self.assertIn('other project untouched', proc.stdout)
+        self.assertIn('rollback kept backup modes', proc.stdout)
+        self.assertIn('verify_live_web_static accepts readable assets', proc.stdout)
+        self.assertIn('verify_live_web_static fails when referenced asset is unreadable/missing', proc.stdout)
 
 
 class WindowsFixTests(unittest.TestCase):
