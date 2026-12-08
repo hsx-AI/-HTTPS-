@@ -314,6 +314,7 @@ class ScriptPresenceTests(unittest.TestCase):
             'update-linux-offline-v2.sh',
             'nqd-wsl-prepare-wheels-v2.sh',
             'nqd_offline_v2_lib.py',
+            'nqd-env-probe-v2.sh',
             'nqd-windows-entry/deploy-nqd.ps1',
             # V1 retained
             'deploy-nqd-windows.ps1',
@@ -326,7 +327,7 @@ class ScriptPresenceTests(unittest.TestCase):
         for rel in ('deploy-nqd-v2.ps1', 'install-nqd-windows-v2.ps1', 'nqd-windows-entry/deploy-nqd.ps1', 'offline-windows-v2.conf.example.ps1'):
             self.assertTrue((deploy / rel).read_bytes().startswith(b'\xef\xbb\xbf'), rel)
         # bash syntax
-        for rel in ('update-linux-offline-v2.sh', 'nqd-wsl-prepare-wheels-v2.sh'):
+        for rel in ('update-linux-offline-v2.sh', 'nqd-wsl-prepare-wheels-v2.sh', 'nqd-env-probe-v2.sh'):
             subprocess.check_call(['bash', '-n', str(deploy / rel)])
 
 
@@ -422,43 +423,97 @@ class WindowsFixTests(unittest.TestCase):
 
 
 class SshProbeAndConfigCompatTests(unittest.TestCase):
-    def test_encoded_ssh_command_round_trip_and_argv_shape(self):
-        script = lib.nuclear_server_probe_script()
-        command = lib.build_ssh_encoded_bash_command(script)
-        # One remote argv: no multiline script dumped beside destination.
-        self.assertTrue(command.startswith('/usr/bin/python3 -c '))
-        self.assertNotIn('\n', command)
-        decoded = lib.decode_ssh_encoded_bash_command(command)
-        expected = lib.to_lf_text(script)
-        if not expected.endswith('\n'):
-            expected += '\n'
-        self.assertEqual(expected, lib.to_lf_text(decoded))
-        self.assertIn('/srv/nuclear-quality-dashboard/venv/bin/python', decoded)
-        self.assertIn('pip list --format=freeze', decoded)
-        self.assertNotIn('nuclear-quality-dashboard.env', decoded)
-        self.assertNotIn('token', decoded.lower())
-        self.assertNotIn('password', decoded.lower())
+    def _sample_probe(self, probe_id: str, *, ok: bool = True) -> dict:
+        return {
+            'schema': 'nqd-env-probe-v2',
+            'probe_id': probe_id,
+            'ok': ok,
+            'error': None if ok else 'boom',
+            'created_at': '2026-03-08T15:00:00+08:00',
+            'service_user': 'nuclear-dashboard',
+            'deploy_root': '/srv/nuclear-quality-dashboard',
+            'system_python': {
+                'version': '3.12.3',
+                'executable': '/usr/bin/python3',
+                'machine': 'x86_64',
+            },
+            'venv_python': {
+                'version': '3.12.3',
+                'executable': '/srv/nuclear-quality-dashboard/venv/bin/python',
+                'machine': 'x86_64',
+            },
+            'packages': [
+                {'name': 'fastapi', 'version': '0.116.1'},
+                {'name': 'uvicorn', 'version': '0.35.0'},
+            ],
+        }
 
-        # Simulate what OpenSSH receives: destination + ONE command string.
-        ssh_argv = ['ssh', '-tt', 'zns@10.32.116.87', command]
-        self.assertEqual(4, len(ssh_argv))
-        self.assertEqual(command, ssh_argv[-1])
-        self.assertNotEqual('bash -s', ssh_argv[-1])
+    def test_probe_script_is_lf_file_and_uses_service_user(self):
+        path = ROOT / 'deploy/nqd-env-probe-v2.sh'
+        raw = path.read_bytes()
+        self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
+        self.assertNotIn(b'\r', raw)
+        text = raw.decode('utf-8')
+        self.assertIn('sudo -u "$service_user"', text)
+        self.assertIn('pip list --format=json', text)
+        self.assertIn('/home/"$owner"/nqd-deploy/probes/', text)
+        self.assertNotRegex(text, r'(?m)^[^#]*nuclear-quality-dashboard\.env')
+        self.assertNotIn('chmod /srv/nuclear-quality-dashboard', text)
+        self.assertNotIn('python3 -c', text)
+        self.assertNotIn('base64', text)
+        subprocess.check_call(['bash', '-n', str(path)])
 
-        # Decode+exec failure must surface non-zero (local python semantics of the same command form).
-        fail_cmd = lib.build_ssh_encoded_bash_command("set -e\necho NQD_VENV_MISSING\nexit 2\n")
-        proc = subprocess.run(['bash', '-lc', fail_cmd], capture_output=True, text=True)
-        self.assertEqual(2, proc.returncode, msg=proc.stdout + proc.stderr)
-        self.assertIn('NQD_VENV_MISSING', proc.stdout)
-    def test_cli_build_ssh_probe_command_verify(self):
-        out = subprocess.check_output(
-            [sys.executable, str(ROOT / 'deploy/nqd_offline_v2_lib.py'), 'build-ssh-probe-command', '--verify'],
-            text=True,
-        ).strip()
-        decoded = lib.decode_ssh_encoded_bash_command(out)
-        self.assertIn('set -euo pipefail', decoded)
+    def test_probe_json_validation_rejects_stale_and_invalid(self):
+        probe_id = 'nqd-probe-test-aaaa'
+        good = lib.validate_probe_result_json(self._sample_probe(probe_id), expected_probe_id=probe_id)
+        self.assertEqual({'fastapi': '0.116.1', 'uvicorn': '0.35.0'}, good['packages_freeze'])
 
-    def test_old_tmp_config_migrates_only_inbox_line(self):
+        decisions = lib.decisions_from_probe(good, config_platform='manylinux2014_x86_64')
+        self.assertEqual('3.12', decisions['python_version'])
+        self.assertEqual('manylinux2014_x86_64', decisions['pip_platform'])
+        self.assertEqual(2, decisions['package_count'])
+        with self.assertRaises(SystemExit):
+            lib.decisions_from_probe(good, config_platform='manylinux2014_aarch64')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            req = Path(tmp) / 'requirements.txt'
+            req.write_text('fastapi==0.116.1\nuvicorn==0.35.0\n', encoding='utf-8')
+            with_deps = lib.decisions_from_probe(good, requirements_path=req)
+            self.assertTrue(with_deps['deps']['satisfied'])
+            self.assertEqual([], with_deps['deps']['missing'])
+            req.write_text('fastapi==0.116.1\nmissingpkg==1.0\n', encoding='utf-8')
+            missing = lib.decisions_from_probe(good, requirements_path=req)
+            self.assertFalse(missing['deps']['satisfied'])
+            self.assertTrue(any('missingpkg' in m for m in missing['deps']['missing']))
+
+        with self.assertRaises(SystemExit):
+            lib.validate_probe_result_json(self._sample_probe('other-id'), expected_probe_id=probe_id)
+        with self.assertRaises(SystemExit):
+            lib.validate_probe_result_json(self._sample_probe(probe_id, ok=False), expected_probe_id=probe_id)
+        with self.assertRaises(SystemExit):
+            bad = self._sample_probe(probe_id)
+            bad['packages'] = []
+            lib.validate_probe_result_json(bad, expected_probe_id=probe_id)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f'{probe_id}.json'
+            path.write_text('{not-json', encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                lib.load_and_validate_probe_file(path, expected_probe_id=probe_id)
+            # Stale file with wrong id
+            path.write_text(json.dumps(self._sample_probe('old-id')), encoding='utf-8')
+            with self.assertRaises(SystemExit):
+                lib.load_and_validate_probe_file(path, expected_probe_id=probe_id)
+
+            # Probe controller refuses non-root (does not treat host root-as-ordinary).
+            rc = subprocess.call(
+                ['bash', str(ROOT / 'deploy/nqd-env-probe-v2.sh'),
+                 '--probe-id', probe_id,
+                 '--result', f'/home/zns/nqd-deploy/probes/{probe_id}.json',
+                 '--owner', 'zns'],
+            )
+            self.assertNotEqual(0, rc)
+
+    def test_old_upload_paths_migrate_to_home_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / 'offline-windows.conf.ps1'
             original = (
@@ -469,17 +524,18 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
                 "$NqdSshRequestTty = $true\n"
             )
             cfg.write_text(original, encoding='utf-8')
-            path, migrate, reason = lib.resolve_v2_remote_package_dir('/tmp')
-            self.assertEqual(lib.NQD_V2_REMOTE_INBOX, path)
-            self.assertTrue(migrate)
-            self.assertIn('/tmp', reason)
+            for legacy in ('/tmp', '/srv/nuclear-quality-dashboard/deploy-inbox'):
+                path, migrate, reason = lib.resolve_v2_remote_package_dir(legacy, ssh_user='zns')
+                self.assertEqual('/home/zns/nqd-deploy/inbox', path)
+                self.assertTrue(migrate)
+                self.assertTrue(reason)
 
             updated, changed = lib.migrate_nqd_remote_package_dir_config_text(original)
             self.assertTrue(changed)
-            self.assertIn("$NqdRemotePackageDir = '/srv/nuclear-quality-dashboard/deploy-inbox'", updated)
+            self.assertIn("$NqdRemotePackageDir = '/home/zns/nqd-deploy/inbox'", updated)
+            self.assertIn("$NqdRemoteDeployRoot = '/home/zns/nqd-deploy'", updated)
             self.assertIn("$NqdSshHost = '10.32.116.87'", updated)
             self.assertIn("$NqdSshUser = 'zns'", updated)
-            self.assertIn("$NqdWorkRoot = 'D:\\NQD-Deploy'", updated)
             self.assertNotIn("$NqdRemotePackageDir = '/tmp'", updated)
 
             backup = Path(tmp) / 'bak.ps1'
@@ -488,83 +544,62 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
                 str(ROOT / 'deploy/nqd_offline_v2_lib.py'),
                 'migrate-remote-inbox-config',
                 str(cfg),
+                '--ssh-user', 'zns',
                 '--write',
                 '--backup',
                 str(backup),
             ])
             self.assertEqual(original, backup.read_text(encoding='utf-8'))
-            self.assertIn("deploy-inbox", cfg.read_text(encoding='utf-8'))
+            self.assertIn('/home/zns/nqd-deploy/inbox', cfg.read_text(encoding='utf-8'))
 
             with self.assertRaises(SystemExit):
-                lib.resolve_v2_remote_package_dir('/var/tmp/other-project')
+                lib.resolve_v2_remote_package_dir('/home/other/nqd-deploy/inbox', ssh_user='zns')
+            with self.assertRaises(SystemExit):
+                lib.resolve_v2_remote_package_dir('/home/zns/anything', ssh_user='zns')
+            with self.assertRaises(SystemExit):
+                lib.resolve_v2_remote_package_dir('/tmp/shared', ssh_user='zns')
 
-    def test_preflight_only_returns_before_apply_prompt(self):
+            self.assertTrue(lib.is_allowed_nqd_remote_path('/home/zns/nqd-deploy/inbox', 'zns'))
+            self.assertFalse(lib.is_allowed_nqd_remote_path('/srv/nuclear-quality-dashboard/deploy-inbox', 'zns'))
+            self.assertFalse(lib.is_allowed_nqd_remote_path('/home/zns', 'zns'))
+
+    def test_preflight_and_probe_flow_source_contracts(self):
         text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
         check_pos = text.index("Write-Host 'PreflightOnly：检查完成，不进入正式部署。'")
         apply_prompt = text.index("Read-Host '确认正式部署请输入 YES'")
-        apply_step = text.index("Write-Step '远端 --apply'")
         self.assertLess(check_pos, apply_prompt)
-        self.assertLess(check_pos, apply_step)
-        # CheckOnly branch returns before YES / apply.
-        self.assertIn('if ($CheckOnly) {', text)
-        self.assertIn('build-ssh-probe-command --verify', text)
-        self.assertIn('Ensure-NqdV2RemoteInboxConfig', text)
-        self.assertNotRegex(text, r'&\s*\$SshExe\s+@sshArgs\s+\$remote\b')
+        self.assertIn('nqd-env-probe-v2.sh', text)
+        self.assertIn('validate-probe-result', text)
+        self.assertIn('--config-platform', text)
+        self.assertIn('--requirements', text)
+        self.assertIn('pip_platform', text)
+        self.assertIn('/home/zns/nqd-deploy', text)
+        self.assertNotIn('build-ssh-probe-command', text)
+        self.assertNotIn('base64.b64decode', text)
 
-    def test_ps_probe_uses_single_remote_command_not_bash_s_stdin(self):
-        text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
-        self.assertIn('$sshArgs += @($Target, $remoteCmd)', text)
-        self.assertNotIn('"bash -s"', text)
-        self.assertIn('exit=$probeExit', text)
-
-    def test_ssh_stage_tty_and_output_handling_split(self):
-        text = (ROOT / 'deploy/deploy-nqd-v2.ps1').read_text(encoding='utf-8-sig')
-        # Probe function body: fixed -T, no 2>&1, exit saved before Fail/logging side effects.
         probe_start = text.index('function Invoke-RemoteProbe')
         probe_end = text.index('function Ensure-NqdV2RemoteInboxConfig')
         probe = text[probe_start:probe_end]
-        self.assertIn("$sshArgs = @('-T')", probe)
-        self.assertIn('Get-NqdSshExtraArgsWithoutTty', probe)
-        self.assertIn('$output = & $SshExe @sshArgs', probe)
-        self.assertNotRegex(probe, r'&\s*\$SshExe\s+@sshArgs\s+2>&1')
-        self.assertNotIn('[bool]$RequestTty', probe)
-        self.assertIn('$probeExit = $LASTEXITCODE', probe)
-        self.assertLess(probe.index('$probeExit = $LASTEXITCODE'), probe.index('if ($probeExit -ne 0)'))
-        self.assertLess(probe.index('if ($probeExit -ne 0)'), probe.index('Set-Content -LiteralPath $OutFile'))
+        self.assertIn("if ($RequestTty) { $sshRun += '-tt' }", probe)
+        self.assertIn('sudo bash', probe)
+        self.assertIn('nuclear-dashboard', probe)
+        self.assertNotRegex(probe, r'&\s*\$SshExe\s+@sshRun\s+2>&1')
+        self.assertIn('$runExit = $LASTEXITCODE', probe)
+        self.assertLess(probe.index('$runExit = $LASTEXITCODE'), probe.index('if ($runExit -ne 0)'))
 
-        # Sudo stages keep -tt and do not capture interactive streams.
-        publish_start = text.index('function Publish-And-DeployV2')
-        publish = text[publish_start:]
-        self.assertIn("if ($RequestTty) { $sshMk += '-tt' }", publish)
+        publish = text[text.index('function Publish-And-DeployV2'):]
+        self.assertIn("mkdir -p '$RemoteInbox'", publish)
+        self.assertNotIn('sudo mkdir -p', publish)
         self.assertIn("if ($RequestTty) { $sshCheck += '-tt' }", publish)
-        self.assertIn("if ($RequestTty) { $sshApply += '-tt' }", publish)
-        self.assertNotRegex(publish, r'&\s*\$SshExe\s+@ssh\w+\s+2>&1')
-        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshMk\b')
-        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshCheck\b')
-        self.assertRegex(publish, r'&\s*\$SshExe\s+@sshApply\b')
         self.assertIn('$NqdSshRequestTty = $true', text)
 
-        # Contract helpers: probe strips tty-enabling extras; sudo keeps -tt.
-        cmd = lib.build_ssh_encoded_bash_command('echo ok\n')
-        probe_argv = lib.build_readonly_probe_ssh_argv(
+        argv = lib.build_interactive_ssh_argv(
             target='zns@10.32.116.87',
-            remote_command=cmd,
-            extra_args=['-tt', '-o', 'RequestTTY=force', '-i', r'C:\keys\nqd'],
-        )
-        self.assertEqual('-T', probe_argv[0])
-        self.assertNotIn('-tt', probe_argv)
-        self.assertNotIn('RequestTTY=force', probe_argv)
-        self.assertIn('-i', probe_argv)
-        self.assertEqual(cmd, probe_argv[-1])
-
-        sudo_argv = lib.build_sudo_stage_ssh_argv(
-            target='zns@10.32.116.87',
-            remote_command="sudo bash /x --check /y",
+            remote_command="sudo bash /home/zns/nqd-deploy/scripts/nqd-env-probe-v2.sh --probe-id x --result /home/zns/nqd-deploy/probes/x.json --owner zns",
             request_tty=True,
-            extra_args=['-i', r'C:\keys\nqd'],
         )
-        self.assertEqual('-tt', sudo_argv[0])
-        self.assertIn('-i', sudo_argv)
+        self.assertEqual('-tt', argv[0])
+        self.assertIn('sudo bash', argv[-1])
 
 
 if __name__ == '__main__':

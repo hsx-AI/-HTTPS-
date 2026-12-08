@@ -7,7 +7,6 @@ Does not talk to the network and never prints secret values from env files.
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -16,13 +15,24 @@ import shutil
 import sqlite3
 import sys
 import tarfile
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Iterable
 
-# Nuclear V2 upload inbox on Ubuntu. Old V1 configs may still say /tmp.
-NQD_V2_REMOTE_INBOX = '/srv/nuclear-quality-dashboard/deploy-inbox'
+# Formal production root (750 nuclear-dashboard). V2 never uploads here as zns.
 NQD_V2_DEPLOY_ROOT = '/srv/nuclear-quality-dashboard'
+# Nuclear-only remote workspace owned by the SSH user (default zns). Not production.
+NQD_V2_REMOTE_WORKSPACE = '/home/zns/nqd-deploy'
+NQD_V2_REMOTE_INBOX = '/home/zns/nqd-deploy/inbox'
+NQD_V2_REMOTE_SCRIPTS = '/home/zns/nqd-deploy/scripts'
+NQD_V2_REMOTE_PROBES = '/home/zns/nqd-deploy/probes'
+# Legacy upload locations that V2 migrates away from (do not delete those dirs remotely).
+NQD_V2_LEGACY_INBOXES = (
+    '/tmp',
+    '/tmp/',
+    '/srv/nuclear-quality-dashboard/deploy-inbox',
+)
 
 TEXT_LF_SUFFIXES = {
     '.sh', '.py', '.service', '.conf', '.example', '.txt', '.json', '.md', '.yml', '.yaml', '.toml', '.ini',
@@ -457,24 +467,14 @@ def filter_ssh_extra_args_without_tty(extra_args: Iterable[str] | None) -> list[
     return out
 
 
-def build_readonly_probe_ssh_argv(
-    *,
-    target: str,
-    remote_command: str,
-    extra_args: Iterable[str] | None = None,
-) -> list[str]:
-    """Argv after ssh.exe for readonly probe: always -T, never -tt, stdout-only capture in PS."""
-    return ['-T', *filter_ssh_extra_args_without_tty(extra_args), target, remote_command]
-
-
-def build_sudo_stage_ssh_argv(
+def build_interactive_ssh_argv(
     *,
     target: str,
     remote_command: str,
     request_tty: bool = True,
     extra_args: Iterable[str] | None = None,
 ) -> list[str]:
-    """Argv after ssh.exe for sudo mkdir/check/apply: keep -tt when configured."""
+    """Argv after ssh.exe for interactive probe/sudo stages: keep -tt; do not capture output in PS."""
     args: list[str] = []
     if request_tty:
         args.append('-tt')
@@ -482,6 +482,40 @@ def build_sudo_stage_ssh_argv(
         args.extend(str(a) for a in extra_args)
     args.extend([target, remote_command])
     return args
+
+
+def nuclear_remote_workspace_paths(ssh_user: str = 'zns') -> dict[str, str]:
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', ssh_user or ''):
+        raise SystemExit(f'invalid ssh user for nuclear workspace: {ssh_user!r}')
+    root = f'/home/{ssh_user}/nqd-deploy'
+    return {
+        'root': root,
+        'inbox': f'{root}/inbox',
+        'scripts': f'{root}/scripts',
+        'probes': f'{root}/probes',
+    }
+
+
+def is_allowed_nqd_remote_path(path: str, ssh_user: str = 'zns') -> bool:
+    """Strict allowlist: only /home/<ssh_user>/nqd-deploy and its known subdirs."""
+    paths = nuclear_remote_workspace_paths(ssh_user)
+    value = (path or '').rstrip('/')
+    allowed = {
+        paths['root'],
+        paths['inbox'],
+        paths['scripts'],
+        paths['probes'],
+    }
+    if value in allowed:
+        return True
+    # Unique probe JSON under probes/
+    if value.startswith(paths['probes'] + '/') and value.endswith('.json'):
+        name = value[len(paths['probes']) + 1 :]
+        return bool(re.fullmatch(r'[A-Za-z0-9._-]+\.json', name))
+    if value.startswith(paths['inbox'] + '/') or value.startswith(paths['scripts'] + '/'):
+        rest = value.split('/', 5)[-1] if False else value[len(paths['root']) + 1 :]
+        return '..' not in rest.split('/')
+    return False
 
 
 def build_entry_forward_params(
@@ -505,109 +539,200 @@ def build_entry_forward_params(
     return params
 
 
-def nuclear_server_probe_script() -> str:
-    """Read-only probe for nuclear Python + venv freeze. No env/credential dumps."""
-    return """set -euo pipefail
-python_bin=/usr/bin/python3
-if [[ -x /usr/bin/python3 ]]; then
-  python_bin=/usr/bin/python3
-fi
-"$python_bin" - <<'PY'
-import json, platform, sys
-print(json.dumps({
-  "python": "%d.%d.%d" % sys.version_info[:3],
-  "executable": sys.executable,
-  "machine": platform.machine(),
-}, ensure_ascii=False))
-PY
-echo '---PIP---'
-if [[ -x /srv/nuclear-quality-dashboard/venv/bin/python ]]; then
-  /srv/nuclear-quality-dashboard/venv/bin/python -m pip list --format=freeze
-else
-  echo 'NQD_VENV_MISSING'
-  exit 2
-fi
-"""
-
-
 def to_lf_text(text: str) -> str:
     return text.replace('\r\n', '\n').replace('\r', '\n')
 
 
-_SSH_ENCODED_PREFIX = (
-    "/usr/bin/python3 -c "
-    "'import base64,os,sys; os.execv(\"/bin/bash\",[\"bash\",\"-c\",base64.b64decode(sys.argv[1]).decode()])' "
-)
+def new_probe_id(now: str | None = None) -> str:
+    stamp = now or time.strftime('%Y%m%d-%H%M%S')
+    ns = getattr(time, 'time_ns', lambda: int(time.time() * 1_000_000_000))()
+    suffix = hashlib.sha256(f'{stamp}-{ns}'.encode('utf-8')).hexdigest()[:8]
+    return f'nqd-probe-{stamp}-{suffix}'
 
 
-def build_ssh_encoded_bash_command(script: str) -> str:
-    """Build a single ssh remote argv: base64 LF script decoded by python3 then exec bash -c.
-
-    Avoids bash -s stdin, nested script quoting, and GNU/BSD `base64 -d` differences.
-    The returned string is ONE remote command argument; ssh must not split it further.
-    `os.execv` preserves the probe script exit code (e.g. 2 when venv is missing).
-    """
-    lf = to_lf_text(script)
-    if not lf.endswith('\n'):
-        lf += '\n'
-    b64 = base64.b64encode(lf.encode('utf-8')).decode('ascii')
-    if any(ch.isspace() for ch in b64):
-        raise SystemExit('base64 payload unexpectedly contains whitespace')
-    return _SSH_ENCODED_PREFIX + b64
+def packages_json_to_freeze_map(packages: list) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in packages or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip().lower().replace('_', '-')
+        ver = str(item.get('version') or '').strip()
+        if name and ver:
+            out[name] = ver
+    return out
 
 
-def decode_ssh_encoded_bash_command(command: str) -> str:
-    """Test helper: recover script text that the remote python3+bash command would run."""
-    text = command.strip()
-    if not text.startswith(_SSH_ENCODED_PREFIX):
-        raise SystemExit(f'unexpected encoded ssh command form: {command!r}')
-    b64 = text[len(_SSH_ENCODED_PREFIX):].strip()
-    if not re.fullmatch(r'[A-Za-z0-9+/=]+', b64):
-        raise SystemExit(f'unexpected base64 payload in ssh command: {b64!r}')
-    return base64.b64decode(b64).decode('utf-8')
+def validate_probe_result_json(
+    payload: dict,
+    *,
+    expected_probe_id: str,
+    expected_python_prefix: str = '3.12',
+) -> dict:
+    """Validate downloaded probe JSON belongs to this call and is structurally sound."""
+    if not isinstance(payload, dict):
+        raise SystemExit('probe result is not a JSON object')
+    if payload.get('schema') != 'nqd-env-probe-v2':
+        raise SystemExit(f"unexpected probe schema: {payload.get('schema')!r}")
+    if payload.get('probe_id') != expected_probe_id:
+        raise SystemExit(
+            f"probe_id mismatch: expected {expected_probe_id!r}, got {payload.get('probe_id')!r} "
+            f'(refusing stale/foreign probe file)'
+        )
+    if payload.get('ok') is not True:
+        raise SystemExit(f"probe reported failure: {payload.get('error') or 'ok!=true'}")
+    venv = payload.get('venv_python') or {}
+    system = payload.get('system_python') or {}
+    if not isinstance(venv, dict) or not isinstance(system, dict):
+        raise SystemExit('probe python sections missing')
+    for label, section in (('venv_python', venv), ('system_python', system)):
+        ver = str(section.get('version') or '')
+        if not ver.startswith(expected_python_prefix):
+            raise SystemExit(f'{label} version {ver!r} is not {expected_python_prefix}.x')
+        if not section.get('executable') or not section.get('machine'):
+            raise SystemExit(f'{label} missing executable/machine')
+    packages = payload.get('packages')
+    if not isinstance(packages, list) or not packages:
+        raise SystemExit('probe packages must be a non-empty list')
+    freeze = packages_json_to_freeze_map(packages)
+    if not freeze:
+        raise SystemExit('probe packages list had no usable name/version entries')
+    payload = dict(payload)
+    payload['packages_freeze'] = freeze
+    return payload
 
 
-def resolve_v2_remote_package_dir(current: str | None) -> tuple[str, bool, str]:
-    """Return (path, needs_compat_migration, reason). Never allows arbitrary dirs."""
-    value = (current or '').strip()
-    if not value:
-        return NQD_V2_REMOTE_INBOX, True, 'missing NqdRemotePackageDir; use V2 deploy-inbox'
-    if value in {'/tmp', '/tmp/'}:
-        return NQD_V2_REMOTE_INBOX, True, 'legacy V1 /tmp is not a nuclear V2 inbox'
-    if value == NQD_V2_REMOTE_INBOX:
-        return value, False, 'already V2 inbox'
-    raise SystemExit(
-        f'NqdRemotePackageDir must be {NQD_V2_REMOTE_INBOX} for V2; refusing {value!r} '
-        f'(remote path checks stay strict; will not accept arbitrary directories)'
+MACHINE_TO_PIP_PLATFORM = {
+    'x86_64': 'manylinux2014_x86_64',
+    'amd64': 'manylinux2014_x86_64',
+    'aarch64': 'manylinux2014_aarch64',
+    'arm64': 'manylinux2014_aarch64',
+}
+
+
+def decisions_from_probe(
+    payload: dict,
+    *,
+    config_platform: str | None = None,
+    requirements_path: Path | None = None,
+) -> dict:
+    """Derive version/arch/deps decisions from validated probe JSON (no SSH-text regex)."""
+    venv = payload['venv_python']
+    machine = str(venv.get('machine') or '').strip()
+    pip_platform = MACHINE_TO_PIP_PLATFORM.get(machine)
+    if not pip_platform:
+        raise SystemExit(f'unsupported probe architecture/machine: {machine!r}')
+    cfg = (config_platform or '').strip()
+    if cfg and cfg != pip_platform:
+        raise SystemExit(
+            f'NqdPipPlatform {cfg!r} conflicts with probe machine {machine!r} '
+            f'(derived {pip_platform!r}); refusing to guess'
+        )
+    full_ver = str(venv.get('version') or '')
+    parts = full_ver.split('.')
+    if len(parts) < 2:
+        raise SystemExit(f'invalid venv python version in probe: {full_ver!r}')
+    python_mm = f'{parts[0]}.{parts[1]}'
+    freeze = dict(payload.get('packages_freeze') or {})
+    out: dict = {
+        'probe_id': payload['probe_id'],
+        'ok': True,
+        'service_user': payload.get('service_user'),
+        'deploy_root': payload.get('deploy_root'),
+        'system_python': payload.get('system_python'),
+        'venv_python': venv,
+        'python_version': python_mm,
+        'python_full': full_ver,
+        'machine': machine,
+        'pip_platform': pip_platform,
+        'package_count': len(payload.get('packages') or []),
+        'packages_freeze': freeze,
+    }
+    if requirements_path is not None:
+        reqs = read_requirements(Path(requirements_path))
+        satisfied, missing = requirements_satisfied(reqs, freeze)
+        out['deps'] = {
+            'satisfied': satisfied,
+            'missing': missing,
+            'requirement_count': len(reqs),
+            'installed_count': len(freeze),
+        }
+    return out
+
+
+def load_and_validate_probe_file(path: Path, *, expected_probe_id: str, expected_python_prefix: str = '3.12') -> dict:
+    path = Path(path)
+    if not path.is_file():
+        raise SystemExit(f'probe result file missing: {path}')
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f'invalid probe JSON: {exc}') from exc
+    return validate_probe_result_json(
+        payload,
+        expected_probe_id=expected_probe_id,
+        expected_python_prefix=expected_python_prefix,
     )
 
 
-def migrate_nqd_remote_package_dir_config_text(text: str, new_value: str = NQD_V2_REMOTE_INBOX) -> tuple[str, bool]:
-    """Replace only $NqdRemotePackageDir assignments. Preserve other settings and BOM-less body."""
+def resolve_v2_remote_package_dir(
+    current: str | None,
+    *,
+    ssh_user: str = 'zns',
+) -> tuple[str, bool, str]:
+    """Return (inbox path, needs_compat_migration, reason). Strict nuclear workspace only."""
+    paths = nuclear_remote_workspace_paths(ssh_user)
+    target = paths['inbox']
+    value = (current or '').strip()
+    if not value:
+        return target, True, 'missing NqdRemotePackageDir; use /home/<user>/nqd-deploy/inbox'
+    if value.rstrip('/') in {p.rstrip('/') for p in NQD_V2_LEGACY_INBOXES}:
+        return target, True, f'legacy upload path {value} is not usable under production 750 perms; use {target}'
+    if value.rstrip('/') == target:
+        return target, False, 'already nuclear V2 inbox under SSH user home'
+    raise SystemExit(
+        f'NqdRemotePackageDir must be {target} for V2; refusing {value!r} '
+        f'(not arbitrary /home, not arbitrary /tmp, not production tree)'
+    )
+
+
+def _replace_or_append_ps_assignment(body: str, name: str, value: str) -> tuple[str, bool]:
+    pattern = re.compile(
+        r"(?m)^(?P<prefix>\s*\$"
+        + re.escape(name)
+        + r"\s*=\s*)(?P<q>['\"])(?P<val>.*?)(?P=q)(?P<suffix>\s*(?:#.*)?)?\s*$"
+    )
+    changed = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        changed = True
+        suffix = match.group('suffix') or ''
+        return f"{match.group('prefix')}'{value}'{suffix}"
+
+    new_body, count = pattern.subn(repl, body)
+    if count == 0:
+        if not new_body.endswith('\n'):
+            new_body += '\n'
+        new_body += f"${name} = '{value}'\n"
+        return new_body, True
+    return new_body, changed
+
+
+def migrate_nqd_remote_package_dir_config_text(
+    text: str,
+    new_value: str = NQD_V2_REMOTE_INBOX,
+    *,
+    deploy_root: str = NQD_V2_REMOTE_WORKSPACE,
+) -> tuple[str, bool]:
+    """Replace only remote workspace-related assignments. Preserve other settings."""
     body = text
     bom = ''
     if body.startswith('\ufeff'):
         bom = '\ufeff'
         body = body[1:]
-    pattern = re.compile(
-        r"(?m)^(?P<prefix>\s*\$NqdRemotePackageDir\s*=\s*)(?P<q>['\"])(?P<val>.*?)(?P=q)(?P<suffix>\s*(?:#.*)?)?\s*$"
-    )
-    found = False
-
-    def repl(match: re.Match[str]) -> str:
-        nonlocal found
-        found = True
-        suffix = match.group('suffix') or ''
-        return f"{match.group('prefix')}'{new_value}'{suffix}"
-
-    new_body, count = pattern.subn(repl, body)
-    if count == 0:
-        # Append if missing entirely.
-        if not new_body.endswith('\n'):
-            new_body += '\n'
-        new_body += f"$NqdRemotePackageDir = '{new_value}'\n"
-        return bom + new_body, True
-    return bom + new_body, found or count > 0
+    body, c1 = _replace_or_append_ps_assignment(body, 'NqdRemotePackageDir', new_value)
+    body, c2 = _replace_or_append_ps_assignment(body, 'NqdRemoteDeployRoot', deploy_root)
+    return bom + body, (c1 or c2)
 
 
 def cmd_filter(args: argparse.Namespace) -> int:
@@ -678,40 +803,69 @@ def cmd_write_lf_copy(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_build_ssh_probe_command(args: argparse.Namespace) -> int:
-    script = nuclear_server_probe_script()
-    command = build_ssh_encoded_bash_command(script)
-    if args.verify:
-        decoded = decode_ssh_encoded_bash_command(command)
-        expected = to_lf_text(script)
-        if not expected.endswith('\n'):
-            expected += '\n'
-        if to_lf_text(decoded) != expected:
-            raise SystemExit('probe command round-trip mismatch')
-    print(command)
-    return 0
-
-
 def cmd_resolve_remote_inbox(args: argparse.Namespace) -> int:
-    path, migrate, reason = resolve_v2_remote_package_dir(args.current)
-    print(json.dumps({'path': path, 'migrate': migrate, 'reason': reason}, ensure_ascii=False))
+    path, migrate, reason = resolve_v2_remote_package_dir(args.current, ssh_user=args.ssh_user)
+    paths = nuclear_remote_workspace_paths(args.ssh_user)
+    print(json.dumps({
+        'path': path,
+        'migrate': migrate,
+        'reason': reason,
+        'deploy_root': paths['root'],
+        'scripts': paths['scripts'],
+        'probes': paths['probes'],
+    }, ensure_ascii=False))
     return 0
 
 
 def cmd_migrate_remote_inbox_config(args: argparse.Namespace) -> int:
     src = Path(args.config)
     original = src.read_text(encoding='utf-8')
-    updated, changed = migrate_nqd_remote_package_dir_config_text(original, args.new_value)
+    paths = nuclear_remote_workspace_paths(args.ssh_user)
+    updated, changed = migrate_nqd_remote_package_dir_config_text(
+        original,
+        args.new_value or paths['inbox'],
+        deploy_root=paths['root'],
+    )
     if args.write:
         if changed and updated != original:
             backup = Path(args.backup) if args.backup else src.with_suffix(src.suffix + '.v2-compat-bak')
             backup.write_text(original, encoding='utf-8')
             src.write_text(updated, encoding='utf-8')
-            print(json.dumps({'changed': True, 'backup': str(backup), 'path': args.new_value}, ensure_ascii=False))
+            print(json.dumps({
+                'changed': True,
+                'backup': str(backup),
+                'path': args.new_value or paths['inbox'],
+                'deploy_root': paths['root'],
+            }, ensure_ascii=False))
         else:
-            print(json.dumps({'changed': False, 'path': args.new_value}, ensure_ascii=False))
+            print(json.dumps({
+                'changed': False,
+                'path': args.new_value or paths['inbox'],
+                'deploy_root': paths['root'],
+            }, ensure_ascii=False))
     else:
         print(updated, end='')
+    return 0
+
+
+def cmd_validate_probe_result(args: argparse.Namespace) -> int:
+    payload = load_and_validate_probe_file(
+        Path(args.path),
+        expected_probe_id=args.probe_id,
+        expected_python_prefix=args.python_prefix,
+    )
+    req = Path(args.requirements) if args.requirements else None
+    decisions = decisions_from_probe(
+        payload,
+        config_platform=args.config_platform or None,
+        requirements_path=req,
+    )
+    print(json.dumps(decisions, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_new_probe_id(args: argparse.Namespace) -> int:
+    print(new_probe_id())
     return 0
 
 
@@ -774,20 +928,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--root', action='append', default=[])
     p.set_defaults(func=cmd_write_lf_copy)
 
-    p = sub.add_parser('build-ssh-probe-command')
-    p.add_argument('--verify', action='store_true')
-    p.set_defaults(func=cmd_build_ssh_probe_command)
-
     p = sub.add_parser('resolve-remote-inbox')
     p.add_argument('--current', default='')
+    p.add_argument('--ssh-user', default='zns')
     p.set_defaults(func=cmd_resolve_remote_inbox)
 
     p = sub.add_parser('migrate-remote-inbox-config')
     p.add_argument('config')
-    p.add_argument('--new-value', default=NQD_V2_REMOTE_INBOX)
+    p.add_argument('--new-value', default='')
+    p.add_argument('--ssh-user', default='zns')
     p.add_argument('--write', action='store_true')
     p.add_argument('--backup', default='')
     p.set_defaults(func=cmd_migrate_remote_inbox_config)
+
+    p = sub.add_parser('validate-probe-result')
+    p.add_argument('path')
+    p.add_argument('--probe-id', required=True)
+    p.add_argument('--python-prefix', default='3.12')
+    p.add_argument('--config-platform', default='')
+    p.add_argument('--requirements', default='')
+    p.set_defaults(func=cmd_validate_probe_result)
+
+    p = sub.add_parser('new-probe-id')
+    p.set_defaults(func=cmd_new_probe_id)
     return parser
 
 

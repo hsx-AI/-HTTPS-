@@ -35,7 +35,7 @@ Mac 上完成开发和本地验收后，用 GitHub Desktop 提交并推送。同
 ```powershell
 cd D:\NQD-Deploy\nuclear-quality-dashboard-src
 .\deploy\install-nqd-windows-v2.ps1
-# 按需编辑 D:\NQD-Deploy\offline-windows.conf.ps1（主机、WSL Python、deploy-inbox 等）
+# 按需编辑 D:\NQD-Deploy\offline-windows.conf.ps1（主机、WSL Python、/home/zns/nqd-deploy 等）
 ```
 
    - 服务器继续使用已有 `/etc/nuclear-quality-dashboard-deploy.conf`（参见 `deploy/update-linux.conf.example`），读取并兼容现网路径，不盲目覆盖。`PLAN_CATALOG_PATH` 若未写入环境文件，V2 按应用默认规则解析为 `ECS_DB_PATH` 同目录下的 `quality_plan_catalog.db`。
@@ -52,7 +52,7 @@ cd D:\NQD-Deploy\nuclear-quality-dashboard-src
 & "D:\NQD-Deploy\scripts\deploy-nqd.ps1" -PreflightOnly
 ```
 
-该命令会：检查 Windows 专用部署副本并 `fetch` GitHub `main`（拉取失败即停；发现受跟踪未提交修改则说明并停止，不用 force checkout/reset/clean）→ SSH 查询服务器 Python 与正式 venv 的 `pip list` → WSL 独立 Python 3.12 按 `dashboard_api/requirements.txt` 解析并下载 Linux 轮子（不支持的写法/源码构建则停止）→ Windows `npm ci` / `npm run build` 并检查相对 `/api` → 从确定提交制作版本化包（LF/无 BOM、SHA-256、依赖报告；排除业务库/PDF/真实配置/凭据）→ 上传到核电独立 `deploy-inbox`（默认 `/srv/nuclear-quality-dashboard/deploy-inbox`）→ 远端 `--check` → 展示结果；仅当输入大写 `YES` 后执行 `--apply`。
+该命令会：检查 Windows 专用部署副本并 `fetch` GitHub `main`（拉取失败即停；发现受跟踪未提交修改则说明并停止，不用 force checkout/reset/clean）→ 在 `/home/zns/nqd-deploy` 初始化核电专用工作区并上传探测脚本，经 `ssh -tt` + `sudo` 以 `nuclear-dashboard` 只读查询正式 venv，下载结构化 JSON 探测结果（不 chmod 生产 750 目录）→ WSL 独立 Python 3.12 按 `dashboard_api/requirements.txt` 解析并下载 Linux 轮子 → Windows `npm ci` / `npm run build` 并检查相对 `/api` → 制作版本化包 → 上传到 `/home/zns/nqd-deploy/inbox` → 远端 `--check` → 仅当输入大写 `YES` 后 `--apply`。
 
 V2 服务器行为要点：
 

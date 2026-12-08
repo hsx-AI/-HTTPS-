@@ -26,8 +26,10 @@ $NqdWslVenvDir = '/mnt/d/NQD-Deploy/wsl-python312/nqd-wheel-venv'
 # Remote host. Interactive SSH/sudo passwords by default; never embed secrets here.
 $NqdSshHost = '10.32.116.87'
 $NqdSshUser = 'zns'
-# Independent nuclear deploy inbox (not an AI bid-eval directory).
-$NqdRemotePackageDir = '/srv/nuclear-quality-dashboard/deploy-inbox'
+# Nuclear-only remote workspace under the SSH user home (NOT production /srv tree).
+# Production stays 750 nuclear-dashboard; zns uploads here then sudo applies.
+$NqdRemoteDeployRoot = '/home/zns/nqd-deploy'
+$NqdRemotePackageDir = '/home/zns/nqd-deploy/inbox'
 
 $NqdSshRequestTty = $true
 $NqdSshExtraArgs = @()

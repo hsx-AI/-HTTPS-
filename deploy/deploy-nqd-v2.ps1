@@ -7,9 +7,10 @@
   Prefer the fixed entry after first-time install:
     & "D:\NQD-Deploy\scripts\deploy-nqd.ps1"
 
-  Flow: fetch GitHub main -> SSH probe server Python/pip -> WSL Python 3.12 wheels ->
-  npm ci/build -> versioned package (LF, SHA256, no business data) -> upload to nuclear
-  deploy-inbox -> remote --check -> confirm YES -> remote --apply.
+  Flow: fetch GitHub main -> upload probe script to /home/zns/nqd-deploy -> sudo probe JSON ->
+  WSL Python 3.12 wheels -> npm ci/build -> versioned package -> upload to
+  /home/zns/nqd-deploy/inbox -> remote --check -> confirm YES -> remote --apply.
+  Does not chmod production /srv/nuclear-quality-dashboard (keeps 750).
 
   Keeps colleague entry deploy/update-linux.sh and V1 offline scripts unchanged.
   Passwords are interactive only; never stored in config or logs.
@@ -131,117 +132,153 @@ function Get-NqdPythonTool {
   Fail '需要本机 Python 以构造 SSH 探测命令 / 配置兼容（不用于服务器运行）'
 }
 
-function Get-NqdSshExtraArgsWithoutTty {
-  # Strip options that would re-enable a TTY for readonly probe (-T must win).
-  param([string[]]$ExtraArgs)
-  if ($null -eq $ExtraArgs -or $ExtraArgs.Count -eq 0) { return @() }
-  $out = New-Object System.Collections.Generic.List[string]
-  for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
-    $arg = [string]$ExtraArgs[$i]
-    if ($arg -match '^-t+$') { continue }
-    if ($arg -match '^-o$' -and ($i + 1) -lt $ExtraArgs.Count) {
-      $opt = [string]$ExtraArgs[$i + 1]
-      if ($opt -match '(?i)^RequestTTY=') {
-        $i++
-        continue
-      }
-      $out.Add($arg) | Out-Null
-      $out.Add($opt) | Out-Null
-      $i++
-      continue
-    }
-    if ($arg -match '(?i)^-oRequestTTY=') { continue }
-    $out.Add($arg) | Out-Null
-  }
-  return @($out.ToArray())
-}
-
 function Invoke-RemoteProbe {
   param(
     [string]$SshExe,
-    [string]$Target,
+    [string]$ScpExe,
+    [string]$SshHost,
+    [string]$SshUser,
     [string[]]$ExtraArgs,
-    [string]$OutFile,
-    [string]$LibPath
+    [bool]$RequestTty,
+    [string]$RemoteDeployRoot,
+    [string]$Repo,
+    [string]$WorkRoot,
+    [string]$LibPath,
+    [string]$LocalResultPath,
+    [string]$ExpectedPythonPrefix,
+    [string]$ConfigPlatform,
+    [string]$RequirementsPath
   )
 
-  Write-Step 'SSH 查询核电 Python 与正式 venv pip list（只读；固定 -T；不读环境文件/凭据）'
-  Write-Host '如提示，请在控制台输入 SSH 密码（stderr 不捕获，不会写入配置或日志）。' -ForegroundColor Yellow
+  Write-Step '环境探测：上传脚本 → sudo -tt 交互执行 → 下载 JSON（不改生产权限/正式 venv）'
+  Write-Host '请在控制台输入 SSH/sudo 密码；本步骤不捕获交互输出，不记录密码。' -ForegroundColor Yellow
   if (-not (Test-Path -LiteralPath $LibPath)) { Fail "缺少 $LibPath" }
 
+  $pathsOk = $RemoteDeployRoot -match "^/home/$([regex]::Escape($SshUser))/nqd-deploy$"
+  if (-not $pathsOk) {
+    Fail "RemoteDeployRoot 必须是 /home/$SshUser/nqd-deploy，拒绝：$RemoteDeployRoot"
+  }
+  $remoteScripts = "$RemoteDeployRoot/scripts"
+  $remoteProbes = "$RemoteDeployRoot/probes"
+  $probeSrc = Join-Path $Repo 'deploy\nqd-env-probe-v2.sh'
+  if (-not (Test-Path -LiteralPath $probeSrc)) { Fail "缺少 $probeSrc" }
+
   $py = Get-NqdPythonTool
-  # Single remote argv: base64 payload decoded by python3 then exec bash -c.
-  $remoteCmd = & $py $LibPath build-ssh-probe-command --verify
-  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteCmd)) {
-    Fail '构造 SSH 探测命令失败'
-  }
-  $remoteCmd = ($remoteCmd | Select-Object -Last 1).ToString().Trim()
-  if ($remoteCmd -notmatch '^/usr/bin/python3 -c .+ [A-Za-z0-9+/=]+$') {
-    Fail "SSH 探测命令格式异常：$remoteCmd"
-  }
-  if ($remoteCmd -match '(?i)(password|token|secret)=') {
-    Fail 'SSH 探测命令意外包含凭据形态内容，已中止'
-  }
+  $probeId = (& $py $LibPath new-probe-id | Select-Object -Last 1).ToString().Trim()
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($probeId)) { Fail '生成 probe_id 失败' }
 
-  # Readonly probe always disables TTY. Do not inherit NqdSshRequestTty / -tt.
-  $safeExtra = Get-NqdSshExtraArgsWithoutTty -ExtraArgs $ExtraArgs
-  $sshArgs = @('-T')
-  $sshArgs += $safeExtra
-  # Exactly: destination, then ONE remote command string.
-  $sshArgs += @($Target, $remoteCmd)
+  # LF/UTF-8 no BOM copy under nuclear Windows work root only (never sed tracked repo).
+  $runDir = Assert-NqdManagedPath -PathValue (Join-Path $WorkRoot 'wsl-run') -ManagedRoot $WorkRoot -Action '准备探测脚本副本'
+  New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+  $localProbe = Join-Path $runDir 'nqd-env-probe-v2.sh'
+  & $py $LibPath write-lf-copy $probeSrc $localProbe --root $WorkRoot
+  if ($LASTEXITCODE -ne 0) { Fail '探测脚本 LF 副本失败' }
 
-  # Capture stdout only. Keep stderr / password prompts on the console (no 2>&1).
-  $output = & $SshExe @sshArgs
-  $probeExit = $LASTEXITCODE
-  if ($probeExit -ne 0) {
-    Fail "SSH 查询服务器环境失败（exit=$probeExit）。探测为只读；未修改正式环境。"
-  }
+  $target = "${SshUser}@${SshHost}"
+  $extra = @()
+  if ($null -ne $ExtraArgs) { $extra = @($ExtraArgs) }
 
-  $text = ''
-  if ($null -ne $output) {
-    if ($output -is [System.Array]) {
-      $text = ($output | ForEach-Object { "$_" }) -join "`n"
-    } else {
-      $text = [string]$output
-    }
-  }
-  Set-Content -LiteralPath $OutFile -Value $text -Encoding UTF8
+  # zns-owned workspace only; do not touch /srv/nuclear-quality-dashboard permissions.
+  Write-Step "初始化核电远端工作区 $RemoteDeployRoot/{inbox,scripts,probes}"
+  $mkCmd = "mkdir -p '$RemoteDeployRoot/inbox' '$remoteScripts' '$remoteProbes' && chmod 700 '$RemoteDeployRoot' && chmod 700 '$RemoteDeployRoot/inbox' '$remoteScripts' '$remoteProbes'"
+  $sshMk = @()
+  if ($RequestTty) { $sshMk += '-tt' }
+  $sshMk += $extra
+  $sshMk += @($target, $mkCmd)
+  & $SshExe @sshMk
+  $mkExit = $LASTEXITCODE
+  if ($mkExit -ne 0) { Fail "创建远端核电工作区失败（exit=$mkExit）" }
 
-  if ($text -match 'NQD_VENV_MISSING') {
-    Fail "服务器正式 venv 不存在（/srv/nuclear-quality-dashboard/venv）。输出已写入 $OutFile"
+  $remoteProbeScript = "$remoteScripts/nqd-env-probe-v2.sh"
+  $remoteResult = "$remoteProbes/$probeId.json"
+  Write-Step "SCP 上传探测脚本到 ${target}:$remoteProbeScript"
+  & $ScpExe @extra $localProbe "${target}:$remoteProbeScript"
+  $scpUp = $LASTEXITCODE
+  if ($scpUp -ne 0) { Fail "SCP 上传探测脚本失败（exit=$scpUp）" }
+
+  Write-Step "SSH -tt 执行：sudo bash …/nqd-env-probe-v2.sh（以 nuclear-dashboard 只读查询正式 venv）"
+  $runCmd = "sudo bash '$remoteProbeScript' --probe-id '$probeId' --result '$remoteResult' --owner '$SshUser'"
+  $sshRun = @()
+  if ($RequestTty) { $sshRun += '-tt' }
+  $sshRun += $extra
+  $sshRun += @($target, $runCmd)
+  # Do not capture interactive TTY output.
+  & $SshExe @sshRun
+  $runExit = $LASTEXITCODE
+  if ($runExit -ne 0) { Fail "远端环境探测失败（exit=$runExit）。未修改正式 venv/生产权限。" }
+
+  Write-Step "SCP 下载探测结果 ${target}:$remoteResult"
+  & $ScpExe @extra "${target}:$remoteResult" $LocalResultPath
+  $scpDown = $LASTEXITCODE
+  if ($scpDown -ne 0) { Fail "SCP 下载探测 JSON 失败（exit=$scpDown）" }
+  if (-not (Test-Path -LiteralPath $LocalResultPath)) { Fail "本地探测结果不存在：$LocalResultPath" }
+
+  $validateArgs = @(
+    $LibPath, 'validate-probe-result', $LocalResultPath,
+    '--probe-id', $probeId,
+    '--python-prefix', $ExpectedPythonPrefix,
+    '--config-platform', $ConfigPlatform
+  )
+  if (-not [string]::IsNullOrWhiteSpace($RequirementsPath)) {
+    $validateArgs += @('--requirements', $RequirementsPath)
   }
-  return $text
+  $validate = & $py @validateArgs
+  $valExit = $LASTEXITCODE
+  if ($valExit -ne 0) {
+    Fail "探测 JSON 校验失败（exit=$valExit）。可能是旧文件、损坏 JSON、架构冲突或非本次 probe_id。"
+  }
+  $jsonText = ($validate | Out-String).Trim()
+  try {
+    $decisions = $jsonText | ConvertFrom-Json
+  } catch {
+    Fail '探测决策 JSON 解析失败（拒绝损坏输出）'
+  }
+  if ([string]$decisions.probe_id -cne $probeId) {
+    Fail "探测决策 probe_id 不属于本次调用（期望 $probeId，得到 $($decisions.probe_id)）"
+  }
+  Write-Host "探测 OK：$probeId；venv=$($decisions.python_full)；arch=$($decisions.machine)；packages=$($decisions.package_count)"
+  if ($null -ne $decisions.deps) {
+    Write-Host "依赖对照（结构化 packages_freeze）：satisfied=$($decisions.deps.satisfied)；missing=$($decisions.deps.missing.Count)；installed=$($decisions.deps.installed_count)"
+  }
+  return $decisions
 }
 
 function Ensure-NqdV2RemoteInboxConfig {
   param(
     [Parameter(Mandatory = $true)][string]$ConfigPath,
     [Parameter(Mandatory = $true)][string]$LibPath,
+    [Parameter(Mandatory = $true)][string]$SshUser,
     [AllowNull()][string]$CurrentValue
   )
 
   $py = Get-NqdPythonTool
-  $resolveJson = & $py $LibPath resolve-remote-inbox --current "$CurrentValue"
+  $resolveJson = & $py $LibPath resolve-remote-inbox --current "$CurrentValue" --ssh-user $SshUser
   if ($LASTEXITCODE -ne 0) {
-    Fail "NqdRemotePackageDir 不被 V2 接受：$CurrentValue（远端路径检查保持严格，仅允许 /srv/nuclear-quality-dashboard/deploy-inbox）"
+    Fail "NqdRemotePackageDir 不被 V2 接受：$CurrentValue（仅允许 /home/$SshUser/nqd-deploy/inbox）"
   }
   $resolved = $resolveJson | ConvertFrom-Json
-  $NqdRemotePackageDir = [string]$resolved.path
+  $inbox = [string]$resolved.path
+  $deployRoot = [string]$resolved.deploy_root
 
   if ([bool]$resolved.migrate) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backup = "$ConfigPath.v2-compat-bak-$stamp"
-    Write-Host "兼容旧配置：NqdRemotePackageDir 从 '$CurrentValue' 迁移为 '$NqdRemotePackageDir'（$($resolved.reason)）" -ForegroundColor Yellow
-    Write-Host "将备份原配置到：$backup" -ForegroundColor Yellow
-    & $py $LibPath migrate-remote-inbox-config $ConfigPath --new-value $NqdRemotePackageDir --write --backup $backup
-    if ($LASTEXITCODE -ne 0) { Fail '写入 V2 兼容的 NqdRemotePackageDir 失败' }
-    Write-Host "已更新配置中的 NqdRemotePackageDir；主机/用户等其余项保留。" -ForegroundColor Green
+    Write-Host "兼容旧配置：NqdRemotePackageDir 从 '$CurrentValue' 迁移为 '$inbox'（$($resolved.reason)）" -ForegroundColor Yellow
+    Write-Host "将备份原配置到：$backup（不删除远端旧上传目录）" -ForegroundColor Yellow
+    & $py $LibPath migrate-remote-inbox-config $ConfigPath --new-value $inbox --ssh-user $SshUser --write --backup $backup
+    if ($LASTEXITCODE -ne 0) { Fail '写入 V2 兼容的远端工作区配置失败' }
+    Write-Host "已更新 NqdRemotePackageDir / NqdRemoteDeployRoot；主机/用户等其余项保留。" -ForegroundColor Green
   }
 
-  if ($NqdRemotePackageDir -ne '/srv/nuclear-quality-dashboard/deploy-inbox') {
-    Fail "内部错误：V2 inbox 解析结果异常：$NqdRemotePackageDir"
+  if ($inbox -ne "/home/$SshUser/nqd-deploy/inbox") {
+    Fail "内部错误：V2 inbox 解析结果异常：$inbox"
   }
-  return $NqdRemotePackageDir
+  return [pscustomobject]@{
+    Inbox     = $inbox
+    DeployRoot = $deployRoot
+    Scripts   = [string]$resolved.scripts
+    Probes    = [string]$resolved.probes
+  }
 }
 
 function Build-FrontendV2([string]$Repo) {
@@ -356,7 +393,8 @@ function New-ReleasePackageV2 {
     [string]$PythonVersion,
     [string]$Platform,
     [string]$WheelDir,
-    [string]$DepsReport
+    [string]$DepsReport,
+    $ProbeDecisions = $null
   )
 
   $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -376,6 +414,7 @@ function New-ReleasePackageV2 {
 
   $deployFiles = @(
     'update-linux-offline-v2.sh',
+    'nqd-env-probe-v2.sh',
     'nqd_offline_v2_lib.py',
     'nqd-wsl-prepare-wheels-v2.sh',
     'nuclear-quality-dashboard-api.service',
@@ -430,6 +469,12 @@ function New-ReleasePackageV2 {
     api_base_path   = '/api'
     notes           = 'Offline V2 package for update-linux-offline-v2.sh; excludes data/ and credentials; does not force softlinks.'
   }
+  if ($null -ne $ProbeDecisions) {
+    $meta['probe_id'] = [string]$ProbeDecisions.probe_id
+    $meta['probe_machine'] = [string]$ProbeDecisions.machine
+    $meta['probe_python_full'] = [string]$ProbeDecisions.python_full
+    $meta['probe_package_count'] = [int]$ProbeDecisions.package_count
+  }
   $metaJson = $meta | ConvertTo-Json -Depth 5
   $metaPath = Join-Path $stage 'META.json'
   # UTF-8 no BOM for Linux-consumed JSON
@@ -475,7 +520,8 @@ function Publish-And-DeployV2 {
     [string]$OfflineScriptPath,
     [string]$SshHost,
     [string]$SshUser,
-    [string]$RemoteDir,
+    [string]$RemoteDeployRoot,
+    [string]$RemoteInbox,
     [string]$SshExe,
     [string]$ScpExe,
     [bool]$RequestTty,
@@ -484,20 +530,28 @@ function Publish-And-DeployV2 {
 
   $target = "${SshUser}@${SshHost}"
   $extra = Get-NqdSshExtraArgs
-  $remotePackage = "$RemoteDir/$PackageName"
-  $remoteScript = "$RemoteDir/update-linux-offline-v2.sh"
+  if ($RemoteDeployRoot -notmatch "^/home/$([regex]::Escape($SshUser))/nqd-deploy$") {
+    Fail "拒绝非核电专用远端工作区：$RemoteDeployRoot"
+  }
+  if ($RemoteInbox -ne "$RemoteDeployRoot/inbox") {
+    Fail "RemoteInbox 必须是 $RemoteDeployRoot/inbox"
+  }
+  $remoteScripts = "$RemoteDeployRoot/scripts"
+  $remotePackage = "$RemoteInbox/$PackageName"
+  $remoteScript = "$remoteScripts/update-linux-offline-v2.sh"
 
   Write-Host '远程步骤支持交互式 SSH/sudo 密码；不使用 BatchMode，不在配置中保存密码。' -ForegroundColor Yellow
+  Write-Host '上传区在 /home/zns/nqd-deploy；不会 chmod/chown 生产 /srv/nuclear-quality-dashboard。' -ForegroundColor Yellow
 
-  # sudo 阶段：按配置保留 -tt，直接连接控制台；不要捕获或合并交互输出。
-  Write-Step "确保远端核电部署目录存在：$RemoteDir"
+  # Workspace owned by zns — no production permission changes.
+  Write-Step "确保远端核电工作区存在：$RemoteDeployRoot"
   $sshMk = @()
   if ($RequestTty) { $sshMk += '-tt' }
   $sshMk += $extra
-  $sshMk += @($target, "sudo mkdir -p '$RemoteDir' && sudo chown ${SshUser}: '${RemoteDir}'")
+  $sshMk += @($target, "mkdir -p '$RemoteInbox' '$remoteScripts' '$RemoteDeployRoot/probes'")
   & $SshExe @sshMk
   $mkExit = $LASTEXITCODE
-  if ($mkExit -ne 0) { Fail "无法准备远端 deploy-inbox（exit=$mkExit）" }
+  if ($mkExit -ne 0) { Fail "无法准备远端核电工作区（exit=$mkExit）" }
 
   Write-Step "SCP 上传发布包到 ${target}:$remotePackage"
   & $ScpExe @extra $PackagePath "${target}:$remotePackage"
@@ -583,7 +637,9 @@ $currentInbox = ''
 if (Get-Variable -Name NqdRemotePackageDir -ErrorAction SilentlyContinue) {
   $currentInbox = [string]$NqdRemotePackageDir
 }
-$NqdRemotePackageDir = Ensure-NqdV2RemoteInboxConfig -ConfigPath $ConfigPath -LibPath $libForConfig -CurrentValue $currentInbox
+$remotePaths = Ensure-NqdV2RemoteInboxConfig -ConfigPath $ConfigPath -LibPath $libForConfig -SshUser $NqdSshUser -CurrentValue $currentInbox
+$NqdRemotePackageDir = [string]$remotePaths.Inbox
+$NqdRemoteDeployRoot = [string]$remotePaths.DeployRoot
 if (-not (Get-Variable -Name NqdSshExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdSshExe)) { $NqdSshExe = 'ssh' }
 if (-not (Get-Variable -Name NqdScpExe -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace($NqdScpExe)) { $NqdScpExe = 'scp' }
 if (-not (Get-Variable -Name NqdCommit -ErrorAction SilentlyContinue)) { $NqdCommit = '' }
@@ -609,27 +665,41 @@ New-Item -ItemType Directory -Force -Path $logsRoot | Out-Null
 
 Ensure-RepoV2 -Root $NqdWorkRoot -Url $NqdRepoUrl -DirName $NqdRepoDirName -Branch $NqdBranch -WantCommit $NqdCommit -NoFetch:$SkipFetch
 
-$probeFile = Join-Path $logsRoot ("server-probe-{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$probeFile = Join-Path $logsRoot ("server-probe-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $probeLib = Join-Path $RepoPath 'deploy\nqd_offline_v2_lib.py'
+$reqForProbe = Join-Path $RepoPath 'dashboard_api\requirements.txt'
+$script:NqdProbeSummary = $null
 if (-not $PackageOnly) {
-  # Readonly probe ignores NqdSshRequestTty and always uses -T (sudo stages still use -tt below).
-  $probeText = Invoke-RemoteProbe `
+  $script:NqdProbeSummary = Invoke-RemoteProbe `
     -SshExe $NqdSshExe `
-    -Target "$NqdSshUser@$NqdSshHost" `
+    -ScpExe $NqdScpExe `
+    -SshHost $NqdSshHost `
+    -SshUser $NqdSshUser `
     -ExtraArgs (Get-NqdSshExtraArgs) `
-    -OutFile $probeFile `
-    -LibPath $probeLib
-  if ($probeText -notmatch '"python": "3\.12') {
-    Fail "服务器 Python 不是 3.12.x，探测结果已写入 $probeFile"
-  }
+    -RequestTty ([bool]$NqdSshRequestTty) `
+    -RemoteDeployRoot $NqdRemoteDeployRoot `
+    -Repo $RepoPath `
+    -WorkRoot $NqdWorkRoot `
+    -LibPath $probeLib `
+    -LocalResultPath $probeFile `
+    -ExpectedPythonPrefix $NqdPythonVersion `
+    -ConfigPlatform $NqdPipPlatform `
+    -RequirementsPath $reqForProbe
+  # Structured probe JSON drives version/arch for subsequent wheel prep (not SSH-text regex).
+  $NqdPythonVersion = [string]$script:NqdProbeSummary.python_version
+  $NqdPipPlatform = [string]$script:NqdProbeSummary.pip_platform
+  $decisionsPath = Join-Path $logsRoot 'server-probe-decisions.json'
+  $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+  $decisionsJson = ($script:NqdProbeSummary | ConvertTo-Json -Depth 8)
+  [System.IO.File]::WriteAllText($decisionsPath, ($decisionsJson -replace "`r`n", "`n" -replace "`r", "`n"), $utf8NoBom)
 } else {
-  Write-Warning 'PackageOnly：跳过 SSH 探测'
+  Write-Warning 'PackageOnly：跳过 SSH 探测；继续使用配置中的 Python/平台'
 }
 
 Build-FrontendV2 -Repo $RepoPath
 $wheelDir = Prepare-WheelsInWsl -Repo $RepoPath -WorkRoot $NqdWorkRoot -Distro $NqdWslDistro -WslPython $NqdWslPython -WslVenv $NqdWslVenvDir -Platform $NqdPipPlatform -Abi $NqdPipAbi -PythonVersion $NqdPythonVersion
 $depsReport = Join-Path $NqdWorkRoot 'logs\deps-report.json'
-$built = New-ReleasePackageV2 -Repo $RepoPath -OutRoot $packagesRoot -FullSha $FullSha -ShortSha $ShortSha -PythonVersion $NqdPythonVersion -Platform $NqdPipPlatform -WheelDir $wheelDir -DepsReport $depsReport
+$built = New-ReleasePackageV2 -Repo $RepoPath -OutRoot $packagesRoot -FullSha $FullSha -ShortSha $ShortSha -PythonVersion $NqdPythonVersion -Platform $NqdPipPlatform -WheelDir $wheelDir -DepsReport $depsReport -ProbeDecisions $script:NqdProbeSummary
 
 Write-Host ""
 Write-Host "V2 发布包：$($built.PackagePath)" -ForegroundColor Green
@@ -647,7 +717,8 @@ Publish-And-DeployV2 `
   -OfflineScriptPath $offlineScript `
   -SshHost $NqdSshHost `
   -SshUser $NqdSshUser `
-  -RemoteDir $NqdRemotePackageDir `
+  -RemoteDeployRoot $NqdRemoteDeployRoot `
+  -RemoteInbox $NqdRemotePackageDir `
   -SshExe $NqdSshExe `
   -ScpExe $NqdScpExe `
   -RequestTty ([bool]$NqdSshRequestTty) `
