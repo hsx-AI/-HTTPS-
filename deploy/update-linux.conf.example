@@ -1,5 +1,6 @@
 # Copy to /etc/nuclear-quality-dashboard-deploy.conf, set root:root and chmod 644.
-# Shared by the original entry (update-linux.sh) and the offline entry (update-linux-offline.sh).
+# Shared by the original entry (update-linux.sh), offline V1 (update-linux-offline.sh),
+# and offline V2 (update-linux-offline-v2.sh). Read and keep existing live values; do not blindly overwrite.
 # Check every value against the actual Ubuntu installation before the first update.
 DEPLOY_BRANCH=main
 DEPLOY_ROOT=/srv/nuclear-quality-dashboard

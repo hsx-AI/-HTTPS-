@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cmd=${1:-}
+state_dir=${NQD_FAKE_STATE:?}
+mkdir -p "$state_dir"
+case "$cmd" in
+  stop) echo stopped >"$state_dir/service"; exit 0 ;;
+  start|restart) echo running >"$state_dir/service"; exit 0 ;;
+  is-active)
+    [[ $(cat "$state_dir/service" 2>/dev/null || echo stopped) == running ]] || exit 3
+    exit 0
+    ;;
+  daemon-reload) exit 0 ;;
+  *) exit 0 ;;
+esac

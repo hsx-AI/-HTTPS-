@@ -1,15 +1,16 @@
 # Windows 公网采集端与 Ubuntu 内网看板部署
 
-## 两套兼容的看板更新入口
+## 多套兼容的看板更新入口
 
-**原部署方式继续保留；Windows 离线部署为新增入口。** 两套方式更新同一套核电质量看板，共用线上目录、systemd、Nginx、Python 环境与数据库结构，互不取代。
+**原部署方式继续保留；旧离线入口保留；Windows + WSL2 离线部署 V2 为新增入口。** 多套方式更新同一套核电质量看板，共用线上目录、systemd 服务名、Nginx 站点、端口、Python 环境与数据库结构，互不取代。
 
 | 入口 | 谁用 | 命令 | Ubuntu 是否需要外网 |
 |---|---|---|---|
 | 原入口 | 同事按现有习惯 | 服务器 Git 检出目录：`sudo ./deploy/update-linux.sh` | 需要（git / npm / pip） |
-| 新增离线入口 | 工位 Windows 远程发布 | Windows：`.\deploy\deploy-nqd-windows.ps1`；服务器：`sudo bash /tmp/update-linux-offline.sh /tmp/nqd-release-*.tgz` | 不需要 |
+| 旧离线入口（保留） | 既有 Windows 离线流程 | Windows：`.\deploy\deploy-nqd-windows.ps1`；服务器：`sudo bash update-linux-offline.sh /path/nqd-release-*.tgz` | 不需要 |
+| **离线 V2（推荐）** | 工位 Windows 固定入口 | `& "D:\NQD-Deploy\scripts\deploy-nqd.ps1"` → 服务器 `update-linux-offline-v2.sh --check/--apply` | 不需要 |
 
-当前看板服务器（离线入口默认值）：IP `10.32.116.87`，SSH 用户 `zns`；后端 `/srv/nuclear-quality-dashboard/app`，前端 `/srv/nuclear-quality-dashboard/web/dist`，venv `/srv/nuclear-quality-dashboard/venv`，数据 `/srv/nuclear-quality-dashboard/data`，环境 `/etc/nuclear-quality-dashboard.env`，服务 `nuclear-quality-dashboard-api.service`，网页 `8090`，API `8787`。Python **3.12.3**。前端继续使用相对路径 `/api`。
+当前看板服务器（离线入口默认值）：IP `10.32.116.87`，SSH 用户 `zns`；后端 `/srv/nuclear-quality-dashboard/app`，前端 `/srv/nuclear-quality-dashboard/web/dist`，venv `/srv/nuclear-quality-dashboard/venv`，数据 `/srv/nuclear-quality-dashboard/data`，环境 `/etc/nuclear-quality-dashboard.env`，服务 `nuclear-quality-dashboard-api.service`，网页 `8090`，API `8787`。Python **3.12.3**。前端继续使用相对路径 `/api`。服务器 `app` 不是 Git 仓库；V2 发布提交导出包，不在正式目录执行 git 写操作。
 
 ### 原入口（保留）
 
@@ -21,39 +22,51 @@ sudo ./deploy/update-linux.sh
 
 Mac 上完成开发和本地验收后，用 GitHub Desktop 提交并推送。同事继续只运行上面这条命令即可。脚本以配置的分支从 `origin` 拉取并快进检出目录，归档 **Git 跟踪的源码** 到独立发布目录；然后执行 `npm ci`、Vue 构建、在新发布目录创建 Python 虚拟环境并安装 `dashboard_api/requirements.txt`（包括 PDF 导入用的 `pdfplumber`）、检查依赖，备份并升级清单 SQLite，切换后端、前端和虚拟环境，更新服务模板，重启并检查 API 与首页。`reportlab` 仅用于本地生成测试 PDF，不装到服务器运行环境。重复执行同一版本不会重复执行已登记的数据库迁移。
 
-### 新增入口：Windows 远程离线部署
+### 离线 V2（推荐）：Windows + WSL2 + Ubuntu
 
-适用：Ubuntu 不能访问外网，由工位 Windows（工作目录与 AI 评标系统分开，例如 `D:\NQD-Deploy`）取公开仓库、构建前端、准备 Linux cp312 离线依赖、生成版本化发布包，再 SCP/SSH 完成更新。
+适用：Ubuntu 不能访问外网；工位 Windows 能访问 GitHub 与内网；工作区与 AI 评标系统分开（`D:\NQD-Deploy`）。V2 使用明确新文件名，旧离线入口文件仍保留。
 
 1. **首次在 Windows 准备（只需一次）**
-   - 安装 Git、Node.js/npm、Python 3（仅作 `pip download` 工具）、OpenSSH 客户端。确认本机能 `ssh zns@10.32.116.87` 用**交互式密码**登录即可；脚本默认也用交互式 SSH/sudo 密码提示，**不要求**公钥或免密 sudo。公钥 / ssh-agent、NOPASSWD 仅为可选项。密码不要写入仓库、配置或发布包。
-   - 工作目录与 AI 评标系统分开，例如：
+   - 安装 Git、Node.js/npm、OpenSSH 客户端、WSL2 发行版 `Ubuntu-24.04`，并在该发行版安装独立的 `/usr/bin/python3.12`。**禁止**改动、重建或复用 AI 评标的 Python 3.11；不要重装 WSL 或修改全局默认 Python 来迁就其他项目。
+   - 确认 `ssh zns@10.32.116.87` 可用**交互式密码**登录；脚本默认交互输入 SSH/sudo 密码，分配 TTY，**不要求**公钥或免密 sudo，不使用 BatchMode，密码不写入配置/日志/发布包。
+   - 若已有 `D:\NQD-Deploy\offline-windows.conf.ps1`，V2 会兼容读取；缺省时用 `deploy/offline-windows-v2.conf.example.ps1`。
+   - 在一份已含 V2 脚本的仓库副本中执行一次安装（或先 clone 再执行）：
 
 ```powershell
-mkdir D:\NQD-Deploy
-cd D:\NQD-Deploy
-git clone https://github.com/hsx-AI/-HTTPS-.git nuclear-quality-dashboard-src
-Copy-Item .\nuclear-quality-dashboard-src\deploy\offline-windows.conf.example.ps1 .\offline-windows.conf.ps1
-# 按需编辑 offline-windows.conf.ps1（默认主机 10.32.116.87、用户 zns）
+cd D:\NQD-Deploy\nuclear-quality-dashboard-src
+.\deploy\install-nqd-windows-v2.ps1
+# 按需编辑 D:\NQD-Deploy\offline-windows.conf.ps1（主机、WSL Python、deploy-inbox 等）
 ```
 
-   - 服务器仍使用与原入口相同的 `/etc/nuclear-quality-dashboard-deploy.conf`（参见 `deploy/update-linux.conf.example`），路径与服务名保持现网不变。
+   - 服务器继续使用已有 `/etc/nuclear-quality-dashboard-deploy.conf`（参见 `deploy/update-linux.conf.example`），读取并兼容现网路径，不盲目覆盖。`PLAN_CATALOG_PATH` 若未写入环境文件，V2 按应用默认规则解析为 `ECS_DB_PATH` 同目录下的 `quality_plan_catalog.db`。
 
 2. **以后每次在 Windows 执行的一条命令**
+
+```powershell
+& "D:\NQD-Deploy\scripts\deploy-nqd.ps1"
+```
+
+仅预检查、不进入正式部署：
+
+```powershell
+& "D:\NQD-Deploy\scripts\deploy-nqd.ps1" -PreflightOnly
+```
+
+该命令会：检查 Windows 专用部署副本并 `fetch` GitHub `main`（拉取失败即停；发现受跟踪未提交修改则说明并停止，不用 force checkout/reset/clean）→ SSH 查询服务器 Python 与正式 venv 的 `pip list` → WSL 独立 Python 3.12 按 `dashboard_api/requirements.txt` 解析并下载 Linux 轮子（不支持的写法/源码构建则停止）→ Windows `npm ci` / `npm run build` 并检查相对 `/api` → 从确定提交制作版本化包（LF/无 BOM、SHA-256、依赖报告；排除业务库/PDF/真实配置/凭据）→ 上传到核电独立 `deploy-inbox`（默认 `/srv/nuclear-quality-dashboard/deploy-inbox`）→ 远端 `--check` → 展示结果；仅当输入大写 `YES` 后执行 `--apply`。
+
+V2 服务器行为要点：
+
+- `--check`：校验包、版本、校验值、目录权限、磁盘、依赖与迁移条件；必要时准备隔离候选 venv 做 `pip check`/导入验证；**不**更新正式程序、**不**切换正式 venv、**不**迁移业务库、**不**重启服务。
+- `--apply`：部署锁防并发；备份程序/前端/（若需）venv；用 SQLite backup API 备份业务库（处理 WAL）；执行版本化迁移；**原地更新**稳定路径下的 `app/dashboard_api` 与 `web/dist`（不强制软链）；依赖有变化才在稳定路径重建 venv；**不改写**线上 systemd/Nginx 文件；重启并检查服务、API、前端与两平台 `available`。
+- 失败记录准确阶段；按能力恢复程序。**代码回退不等于数据库已恢复。**
+
+### 旧离线入口（保留）
 
 ```powershell
 D:\NQD-Deploy\nuclear-quality-dashboard-src\deploy\deploy-nqd-windows.ps1 -ConfigPath D:\NQD-Deploy\offline-windows.conf.ps1
 ```
 
-该命令会：fetch 选定提交 → `npm ci` / `npm run build` → 按 Python **3.12** 下载 `manylinux` 轮子 → 生成 `D:\NQD-Deploy\packages\nqd-release-*.tgz`（含程序、`dist`、迁移相关代码、离线依赖与部署模板；**不含** `data/` 与凭据）→ 打包前/归档后做关键文件完整性检查 → SCP 上传 → SSH 调用 `update-linux-offline.sh` 做检查、备份、迁移、发布、重启与验收。仓库中的 `deploy/*.ps1` 使用 **UTF-8 BOM**，以便 Windows PowerShell 5.1 直接运行；Ubuntu 应用阶段只用包内轮子（`--no-index`），不再执行联网的 `pip install --upgrade pip`。
-
-仅打包不上传时加 `-PackageOnly`。服务器侧也可手工执行：
-
-```bash
-sudo bash /tmp/update-linux-offline.sh /tmp/nqd-release-时间-提交.tgz
-```
-
-离线脚本与原入口一样切换 `app/dashboard_api`、`web/dist`、`venv`，并保留 `data/`、`/etc/nuclear-quality-dashboard.env` 中的业务库、上传清单、动态历史、环境配置和同步令牌，以保护 Windows 采集与整库推送。失败时打印具体步骤；**代码恢复**使用 `releases/previous-*` 回退程序与服务模板；**数据库恢复**需停服务后从 `backups/` 手工恢复，脚本不会自动回滚库，以免覆盖切换后的新业务写入。
+对应服务器脚本仍为 `deploy/update-linux-offline.sh`。新工作请优先用 V2。
 
 ### 首次接入必须核对
 

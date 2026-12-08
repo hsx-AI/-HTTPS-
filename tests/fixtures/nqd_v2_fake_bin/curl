@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Last non-option arg is URL.
+url=${@: -1}
+state_dir=${NQD_FAKE_STATE:?}
+if [[ $url == */api/health ]]; then
+  cat <<'JSON'
+{"ok":true,"sources":[{"id":"ae","label":"AE","available":true},{"id":"cgn","label":"CGN","available":true}],"message":"ready"}
+JSON
+  exit 0
+fi
+if [[ $url == */ ]]; then
+  echo '<!doctype html><div id="app"></div>'
+  exit 0
+fi
+exit 0

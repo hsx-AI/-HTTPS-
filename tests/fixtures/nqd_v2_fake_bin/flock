@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# flock -n FD  -> succeed; used as: flock -n 9
+exit 0

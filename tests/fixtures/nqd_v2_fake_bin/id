@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == -u ]]; then echo 0; exit 0; fi
+if [[ ${1:-} == -gn ]]; then echo staff; exit 0; fi
+if [[ ${1:-} == -g ]]; then echo 0; exit 0; fi
+# id username
+exit 0

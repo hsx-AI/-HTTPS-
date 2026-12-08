@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == -t ]]; then exit 0; fi
+exit 0

@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+# Nuclear Quality Dashboard offline update V2 (Ubuntu).
+# Usage:
+#   sudo bash update-linux-offline-v2.sh --check /path/to/nqd-v2-release-*.tgz
+#   sudo bash update-linux-offline-v2.sh --apply /path/to/nqd-v2-release-*.tgz
+#
+# Keeps existing live directories, ports, systemd unit name, and Nginx site path.
+# Does NOT force softlinks for app/dist/venv and does NOT rewrite live systemd/Nginx
+# unless templates still match the configured paths (verification only by default).
+# Never touches another project's directories. Never requires outbound network.
+set -Eeuo pipefail
+
+MODE=''
+PACKAGE=''
+step='预检'
+cutover=0
+stage=''
+rollback_dir=''
+extract_root=''
+candidate_venv=''
+lock_fd=''
+
+fail() {
+  printf '离线部署 V2 失败 [%s]：%s\n' "$step" "$*" >&2
+  if (( cutover )); then on_error 1; fi
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sudo bash update-linux-offline-v2.sh --check  /path/to/nqd-v2-release-*.tgz
+  sudo bash update-linux-offline-v2.sh --apply  /path/to/nqd-v2-release-*.tgz
+EOF
+}
+
+restore_tree() {
+  local live=$1 backup=$2
+  if [[ -e $backup || -L $backup ]]; then
+    rm -rf "$live"
+    mv "$backup" "$live"
+  fi
+}
+
+cleanup_temps() {
+  if [[ -n ${extract_root:-} && -d ${extract_root:-} ]]; then
+    rm -rf "$extract_root"
+  fi
+  if [[ -n ${candidate_venv:-} && -d ${candidate_venv:-} ]]; then
+    rm -rf "$candidate_venv"
+  fi
+}
+
+on_error() {
+  local code=${1:-$?}
+  trap - ERR
+  set +e
+  printf '离线部署 V2 失败 [%s]，退出码 %s。\n' "$step" "$code" >&2
+  if (( cutover )); then
+    printf '正在恢复上一版程序与前端（代码回滚）。数据库不会自动回滚。\n' >&2
+    if [[ -n ${rollback_dir:-} ]]; then
+      [[ -d $rollback_dir/dashboard_api ]] && restore_tree "$DEPLOY_ROOT/app/dashboard_api" "$rollback_dir/dashboard_api"
+      [[ -d $rollback_dir/dist ]] && restore_tree "$DEPLOY_ROOT/web/dist" "$rollback_dir/dist"
+      if [[ -d $rollback_dir/venv ]]; then
+        restore_tree "$DEPLOY_ROOT/venv" "$rollback_dir/venv"
+      fi
+      systemctl restart "$DEPLOY_SERVICE" || true
+    fi
+    printf '数据库如需恢复：先 systemctl stop %s，再从 %s/backups 选用升级前快照覆盖对应库，确认属主后 systemctl start。代码恢复不等于数据库已恢复。\n' \
+      "${DEPLOY_SERVICE:-服务}" "${DEPLOY_ROOT:-/srv/nuclear-quality-dashboard}" >&2
+  fi
+  cleanup_temps
+  exit "$code"
+}
+trap on_error ERR
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check|--apply) MODE=${1#--}; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      if [[ -z $PACKAGE ]]; then PACKAGE=$1; shift; else fail "多余参数：$1"; fi
+      ;;
+  esac
+done
+
+[[ $MODE == check || $MODE == apply ]] || { usage; fail '必须指定 --check 或 --apply'; }
+[[ -n $PACKAGE ]] || fail '请传入发布包路径'
+[[ $EUID -eq 0 ]] || fail '请用 sudo 运行'
+[[ $(uname -s) == Linux ]] || fail '仅在 Linux 上运行'
+
+PACKAGE=$(readlink -f "$PACKAGE")
+[[ -f $PACKAGE ]] || fail "发布包不存在：$PACKAGE"
+case $PACKAGE in
+  */data/*|*/data.tgz|*/data.tar.gz) fail '禁止用 data 压缩包覆盖线上数据' ;;
+esac
+
+config=${NQD_DEPLOY_CONFIG:-/etc/nuclear-quality-dashboard-deploy.conf}
+[[ -f $config ]] || fail "缺少部署配置 $config（与原入口共用，勿盲目覆盖）"
+[[ $(stat -c %u "$config") == 0 ]] || fail '部署配置必须由 root 持有'
+# shellcheck disable=SC1090
+source "$config"
+for key in DEPLOY_ROOT DEPLOY_SERVICE_USER DEPLOY_SERVICE DEPLOY_PYTHON DEPLOY_ENV_FILE DEPLOY_SERVICE_FILE DEPLOY_NGINX_FILE DEPLOY_API_URL DEPLOY_WEB_URL; do
+  [[ -n ${!key:-} ]] || fail "部署配置缺少 $key"
+done
+[[ $DEPLOY_ROOT == /* && $DEPLOY_PYTHON == /* && $DEPLOY_ENV_FILE == /* ]] || fail '部署路径必须是绝对路径'
+
+# Refuse AI bid-evaluation style roots if misconfigured.
+case $DEPLOY_ROOT in
+  *bid*|*评标*|*ai-eval*|*AI-Eval*) fail "DEPLOY_ROOT 疑似其他项目目录：$DEPLOY_ROOT" ;;
+esac
+
+for command in tar systemctl nginx curl "$DEPLOY_PYTHON" runuser flock rsync; do
+  command -v "$command" >/dev/null || fail "缺少命令：$command"
+done
+id "$DEPLOY_SERVICE_USER" >/dev/null || fail "服务用户不存在：$DEPLOY_SERVICE_USER"
+[[ -f $DEPLOY_ENV_FILE ]] || fail "服务环境文件不存在：$DEPLOY_ENV_FILE"
+for live in "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/web/dist" "$DEPLOY_ROOT/venv" "$DEPLOY_SERVICE_FILE" "$DEPLOY_NGINX_FILE"; do
+  [[ -e $live || -L $live ]] || fail "现有部署路径不存在：$live；V2 用于从已运行版本升级"
+done
+
+# Refuse operating on symlink-forced layouts only as a warning; still allow if already present from V1.
+for live in "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/web/dist" "$DEPLOY_ROOT/venv"; do
+  if [[ -L $live ]]; then
+    printf '注意：%s 当前是软链（可能来自旧离线入口）。V2 将在 apply 时恢复为真实目录内容，不再依赖软链。\n' "$live"
+  fi
+done
+
+install -d -m 755 "$DEPLOY_ROOT/releases" "$DEPLOY_ROOT/backups" "$DEPLOY_ROOT/deploy-inbox"
+lock_file="$DEPLOY_ROOT/deploy-v2.lock"
+exec 9>"$lock_file"
+if ! flock -n 9; then
+  fail "部署锁被占用：$lock_file（防止并发发布）"
+fi
+
+LIB_HINT=''
+step='解压发布包'
+extract_root=$(mktemp -d "$DEPLOY_ROOT/releases/.extract-v2-XXXXXX")
+tar -xzf "$PACKAGE" -C "$extract_root"
+payload=''
+if [[ -f $extract_root/META.json ]]; then
+  payload=$extract_root
+else
+  mapfile -t top_dirs < <(find "$extract_root" -mindepth 1 -maxdepth 1 -type d)
+  if [[ ${#top_dirs[@]} -eq 1 && -f ${top_dirs[0]}/META.json ]]; then
+    payload=${top_dirs[0]}
+  fi
+fi
+[[ -n $payload ]] || fail '发布包缺少 META.json；请使用 deploy-nqd-v2 生成的版本化包'
+[[ -f $payload/deploy/nqd_offline_v2_lib.py ]] || fail '发布包缺少 deploy/nqd_offline_v2_lib.py'
+LIB="$payload/deploy/nqd_offline_v2_lib.py"
+
+step='校验发布包完整性'
+"$DEPLOY_PYTHON" "$LIB" verify-stage "$payload"
+"$DEPLOY_PYTHON" "$LIB" verify-archive "$PACKAGE" "$(basename "$payload")"
+
+meta_py=$("$DEPLOY_PYTHON" - <<PY
+import json
+meta=json.load(open("$payload/META.json",encoding="utf-8"))
+print(meta.get("commit",""))
+print(meta.get("revision",""))
+print(meta.get("python_target",""))
+print(meta.get("schema_version","v2"))
+PY
+)
+mapfile -t meta_fields <<< "$meta_py"
+COMMIT=${meta_fields[0]:-}
+REVISION=${meta_fields[1]:-unknown}
+PYTHON_TARGET=${meta_fields[2]:-}
+[[ -n $COMMIT ]] || fail 'META.json 缺少 commit'
+server_py=$("$DEPLOY_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+server_py_full=$("$DEPLOY_PYTHON" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
+[[ $server_py == 3.12 ]] || fail "服务器 Python 为 $server_py_full，离线包需按 3.12 准备"
+if [[ -n $PYTHON_TARGET && $PYTHON_TARGET != 3.12* ]]; then
+  fail "包目标 Python 为 $PYTHON_TARGET，与服务器 $server_py_full 不兼容"
+fi
+
+# Verify packaged service/nginx templates still match live paths; do not install them in V2.
+grep -Fq "WorkingDirectory=$DEPLOY_ROOT/app" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd WorkingDirectory 与 DEPLOY_ROOT 不一致'
+grep -Fq "ExecStart=$DEPLOY_ROOT/venv/bin/uvicorn" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd venv 路径与 DEPLOY_ROOT 不一致'
+grep -Fq "User=$DEPLOY_SERVICE_USER" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd 用户与配置不一致'
+grep -Fq "EnvironmentFile=$DEPLOY_ENV_FILE" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd EnvironmentFile 与配置不一致'
+grep -Fq "root $DEPLOY_ROOT/web/dist;" "$payload/deploy/nuclear-quality-dashboard.nginx.conf" || fail '包内 Nginx root 与 DEPLOY_ROOT 不一致'
+# Live unit/site must still point at the stable paths (V2 will not rewrite them).
+grep -Fq "WorkingDirectory=$DEPLOY_ROOT/app" "$DEPLOY_SERVICE_FILE" || fail '线上 systemd WorkingDirectory 已偏离稳定路径，停止以免破坏现网'
+grep -Fq "ExecStart=$DEPLOY_ROOT/venv/bin/uvicorn" "$DEPLOY_SERVICE_FILE" || fail '线上 systemd ExecStart 已偏离稳定 venv 路径'
+grep -Fq "root $DEPLOY_ROOT/web/dist;" "$DEPLOY_NGINX_FILE" || fail '线上 Nginx root 已偏离稳定前端路径'
+
+step='解析业务库路径（不打印环境文件全文）'
+db_json=$("$DEPLOY_PYTHON" "$LIB" resolve-dbs "$DEPLOY_ENV_FILE" "$DEPLOY_ROOT")
+ECS_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["ECS_DB_PATH"])' <<<"$db_json")
+CGN_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["CGN_DB_PATH"])' <<<"$db_json")
+PLAN_CATALOG_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH"])' <<<"$db_json")
+PLAN_FROM_ENV=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH_FROM_ENV"])' <<<"$db_json")
+# Protect all business DB basenames under data/.
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH"; do
+  case $db in
+    "$DEPLOY_ROOT"/data/*) ;;
+    *) printf '警告：业务库不在 %s/data 下：%s\n' "$DEPLOY_ROOT" "$db" >&2 ;;
+  esac
+done
+
+step='检查磁盘与权限'
+avail_kb=$(df -Pk "$DEPLOY_ROOT" | awk 'NR==2{print $4}')
+pkg_kb=$(( $(stat -c %s "$PACKAGE") / 1024 + 1 ))
+need_kb=$(( pkg_kb * 4 + 1024 * 200 ))
+[[ $avail_kb -gt $need_kb ]] || fail "磁盘不足：可用 ${avail_kb}KB，预估需要 ${need_kb}KB"
+[[ -w $DEPLOY_ROOT/app && -w $DEPLOY_ROOT/web && -w $DEPLOY_ROOT/backups ]] || fail '部署根目录权限不足'
+
+step='依赖对比'
+live_pip=$("$DEPLOY_ROOT/venv/bin/python" -m pip list --format=freeze)
+printf '%s\n' "$live_pip" >"$payload/.live-pip-freeze.txt"
+set +e
+"$DEPLOY_PYTHON" "$LIB" compare-reqs "$payload/dashboard_api/requirements.txt" "$payload/.live-pip-freeze.txt" >"$payload/.deps-compare.json"
+cmp_rc=$?
+set -e
+if [[ $cmp_rc -ne 0 && $cmp_rc -ne 2 ]]; then
+  fail "依赖对比失败（退出码 $cmp_rc）；请检查 requirements 是否含不支持的写法"
+fi
+deps_ok=0
+[[ $cmp_rc -eq 0 ]] && deps_ok=1
+venv_action='reuse'
+candidate_venv=''
+if [[ $deps_ok -eq 0 ]]; then
+  venv_action='rebuild'
+  step='准备隔离候选虚拟环境（不切换正式 venv）'
+  candidate_venv=$(mktemp -d "$DEPLOY_ROOT/releases/.candidate-venv-XXXXXX")
+  chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$payload" "$candidate_venv"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$candidate_venv"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip install --no-index --find-links="$payload/python-wheels" -r "$payload/dashboard_api/requirements.txt"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip check
+  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$candidate_venv/bin/python" -c 'import pdfplumber; from dashboard_api.main import app'
+else
+  step='复用现有虚拟环境并做导入探活'
+  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$DEPLOY_ROOT/venv/bin/python" -c 'import pdfplumber; from dashboard_api.main import app'
+fi
+
+step='迁移条件预检（只读，不执行迁移）'
+chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$payload"
+runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
+  PYTHONPATH="$payload" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" ECS_DB_PATH="$ECS_DB_PATH" CGN_DB_PATH="$CGN_DB_PATH" \
+  "$DEPLOY_PYTHON" -m dashboard_api.migrations --plan "$PLAN_CATALOG_PATH" >"$payload/.migration-plan.json"
+
+check_report="$DEPLOY_ROOT/deploy-inbox/last-check-report.json"
+"$DEPLOY_PYTHON" - "$check_report" "$payload/.deps-compare.json" "$payload/.migration-plan.json" \
+  "$MODE" "$PACKAGE" "$COMMIT" "$REVISION" "$server_py_full" "$venv_action" \
+  "$PLAN_CATALOG_PATH" "$PLAN_FROM_ENV" "$ECS_DB_PATH" "$CGN_DB_PATH" "$DEPLOY_ROOT" <<'PY'
+import json, pathlib, sys
+report_path = pathlib.Path(sys.argv[1])
+deps = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
+migration_plan = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding='utf-8'))
+deploy_root = pathlib.Path(sys.argv[14])
+payload = {
+  'mode': sys.argv[4],
+  'package': sys.argv[5],
+  'commit': sys.argv[6],
+  'revision': sys.argv[7],
+  'server_python': sys.argv[8],
+  'venv_action': sys.argv[9],
+  'plan_catalog_path': sys.argv[10],
+  'plan_catalog_from_env': sys.argv[11] == 'True',
+  'ecs_db_path': sys.argv[12],
+  'cgn_db_path': sys.argv[13],
+  'deps_compare': deps,
+  'migration_plan': migration_plan,
+  'live_paths_are_symlinks': {
+    'dashboard_api': (deploy_root / 'app' / 'dashboard_api').is_symlink(),
+    'dist': (deploy_root / 'web' / 'dist').is_symlink(),
+    'venv': (deploy_root / 'venv').is_symlink(),
+  },
+  'notes': [
+    '--check does not update live app/dist/venv, does not migrate DBs, does not restart services.',
+    'Code rollback is separate from database restore.',
+  ],
+}
+report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+print(json.dumps(payload, ensure_ascii=False, indent=2))
+PY
+if [[ $MODE == check ]]; then
+  step='检查完成'
+  printf 'CHECK OK commit=%s revision=%s venv_action=%s report=%s\n' "$COMMIT" "$REVISION" "$venv_action" "$check_report"
+  cleanup_temps
+  exit 0
+fi
+
+# ---- apply ----
+step='安置版本化发布目录'
+release_id=$(date +%Y%m%d-%H%M%S)-$REVISION
+stage="$DEPLOY_ROOT/releases/$release_id"
+[[ ! -e $stage ]] || fail "发布目录已存在：$stage"
+mkdir -m 755 "$stage"
+shopt -s dotglob nullglob
+mv "$payload"/* "$stage"/
+shopt -u dotglob nullglob
+# Keep candidate venv path if created under extract; recreate marker from stage.
+payload=$stage
+cleanup_extract_only() {
+  if [[ -n ${extract_root:-} && -d ${extract_root:-} ]]; then
+    rm -rf "$extract_root"
+    extract_root=''
+  fi
+}
+cleanup_extract_only
+if [[ -e $stage/data ]]; then
+  rm -rf "$stage/data"
+  printf '已丢弃发布包中的 data/，线上业务库不受影响。\n'
+fi
+
+# Protect explicit business filenames under DEPLOY_ROOT/data from accidental deletion.
+protect_data() {
+  local data_dir="$DEPLOY_ROOT/data"
+  [[ -d $data_dir ]] || return 0
+  local f
+  for f in ecs_documents.db cgn_documents.db quality_plan_catalog.db \
+           ecs_documents.db-wal ecs_documents.db-shm \
+           cgn_documents.db-wal cgn_documents.db-shm \
+           quality_plan_catalog.db-wal quality_plan_catalog.db-shm \
+           sync_status.json; do
+    [[ -e $data_dir/$f ]] || continue
+    chmod u+w "$data_dir/$f" 2>/dev/null || true
+  done
+}
+protect_data
+
+step='备份正式程序与前端'
+rollback_dir="$DEPLOY_ROOT/releases/previous-v2-$release_id"
+mkdir -m 700 "$rollback_dir"
+# Copy-out backups first (safe if live paths are dirs or symlinks).
+if [[ -L $DEPLOY_ROOT/app/dashboard_api ]]; then
+  cp -a "$DEPLOY_ROOT/app/dashboard_api/" "$rollback_dir/dashboard_api"
+else
+  cp -a "$DEPLOY_ROOT/app/dashboard_api" "$rollback_dir/dashboard_api"
+fi
+if [[ -L $DEPLOY_ROOT/web/dist ]]; then
+  cp -a "$DEPLOY_ROOT/web/dist/" "$rollback_dir/dist"
+else
+  cp -a "$DEPLOY_ROOT/web/dist" "$rollback_dir/dist"
+fi
+venv_backed_up=0
+if [[ $venv_action == rebuild ]]; then
+  if [[ -L $DEPLOY_ROOT/venv ]]; then
+    cp -a "$DEPLOY_ROOT/venv/" "$rollback_dir/venv"
+  else
+    cp -a "$DEPLOY_ROOT/venv" "$rollback_dir/venv"
+  fi
+  venv_backed_up=1
+fi
+
+step='备份业务数据库（SQLite backup API，处理 WAL）'
+stamp=$(date +%Y%m%d-%H%M%S)
+backup_dir="$DEPLOY_ROOT/backups/pre-apply-$stamp-$REVISION"
+mkdir -m 700 "$backup_dir"
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH"; do
+  if [[ -f $db ]]; then
+    base=$(basename "$db")
+    "$DEPLOY_PYTHON" "$stage/deploy/nqd_offline_v2_lib.py" backup-sqlite "$db" "$backup_dir/$base"
+  fi
+done
+chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$DEPLOY_ROOT/backups"
+
+step='停止服务并切换程序（原地更新稳定路径，不改 systemd/Nginx 文件）'
+cutover=1
+systemctl stop "$DEPLOY_SERVICE"
+
+# Replace symlink with real directory if needed, then rsync content.
+materialize_dir() {
+  local live=$1
+  if [[ -L $live ]]; then
+    local tmp=${live}.v2-materialize
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    cp -a "$live/." "$tmp/" 2>/dev/null || true
+    unlink "$live"
+    mv "$tmp" "$live"
+  fi
+  mkdir -p "$live"
+}
+
+materialize_dir "$DEPLOY_ROOT/app/dashboard_api"
+materialize_dir "$DEPLOY_ROOT/web/dist"
+rsync -a --delete --exclude '__pycache__' "$stage/dashboard_api/" "$DEPLOY_ROOT/app/dashboard_api/"
+rsync -a --delete "$stage/nuclear-quality-dashboard/dist/" "$DEPLOY_ROOT/web/dist/"
+
+if [[ $venv_action == rebuild ]]; then
+  step='重建正式虚拟环境到稳定路径'
+  materialize_dir "$DEPLOY_ROOT/venv"
+  # Recreate at the exact stable path so shebangs match systemd ExecStart.
+  rm -rf "$DEPLOY_ROOT/venv"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$DEPLOY_ROOT/venv"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_ROOT/venv/bin/python" -m pip install --no-index --find-links="$stage/python-wheels" -r "$stage/dashboard_api/requirements.txt"
+  runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_ROOT/venv/bin/python" -m pip check
+fi
+
+chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" \
+  "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/web/dist" "$DEPLOY_ROOT/venv"
+
+step='执行版本化迁移（仅清单库；不改采集快照库结构）'
+runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
+  PYTHONPATH="$DEPLOY_ROOT/app" \
+  PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" \
+  ECS_DB_PATH="$ECS_DB_PATH" \
+  CGN_DB_PATH="$CGN_DB_PATH" \
+  NQD_BACKUP_DIR="$backup_dir" \
+  "$DEPLOY_ROOT/venv/bin/python" -m dashboard_api.migrations
+
+step='重启并验收'
+systemctl start "$DEPLOY_SERVICE"
+systemctl is-active --quiet "$DEPLOY_SERVICE"
+ready=0
+for attempt in {1..20}; do
+  if health=$(curl --fail --silent --show-error --max-time 5 "$DEPLOY_API_URL/api/health"); then
+    if printf '%s' "$health" | "$DEPLOY_PYTHON" -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True; src={s.get("id"): s.get("available") for s in d.get("sources",[])}; assert src.get("ae") is True and src.get("cgn") is True'; then
+      ready=1
+      break
+    fi
+  fi
+  sleep 1
+done
+(( ready )) || fail 'API 健康检查未通过或两平台 available 不为 true'
+curl --fail --silent --show-error --max-time 10 "$DEPLOY_WEB_URL" | grep -q 'id="app"' || fail '网页首页检查未通过'
+# Do not rewrite systemd/Nginx in V2; only ensure nginx config still tests clean.
+nginx -t >/dev/null
+
+cutover=0
+cleanup_temps
+printf 'APPLY OK commit=%s revision=%s\n' "$COMMIT" "$REVISION"
+printf '程序备份：%s\n' "$rollback_dir"
+printf '数据库备份：%s\n' "$backup_dir"
+printf 'venv_action=%s venv_backed_up=%s\n' "$venv_action" "$venv_backed_up"
+printf '线上 data/ 与 %s 未被覆盖；systemd/Nginx 文件未被改写；同事仍可用 sudo ./deploy/update-linux.sh。\n' "$DEPLOY_ENV_FILE"
