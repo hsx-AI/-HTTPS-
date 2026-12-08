@@ -289,8 +289,8 @@ def verify_archive(package: Path, release_name: str) -> None:
 def parse_env_file(path: Path) -> dict[str, str]:
     """Parse KEY=VALUE lines. Never print values to callers that log blindly."""
     values: dict[str, str] = {}
-    for line in Path(path).read_text(encoding='utf-8').splitlines():
-        line = line.strip()
+    for line in read_text_utf8(path).splitlines():
+        line = line.replace('\ufeff', '').strip()
         if not line or line.startswith('#') or '=' not in line:
             continue
         key, value = line.split('=', 1)
@@ -317,8 +317,34 @@ def resolve_db_paths(env_file: Path, deploy_root: Path) -> dict[str, str]:
     return out
 
 
+def read_text_utf8(path: Path) -> str:
+    """Read text as UTF-8 with or without BOM (utf-8-sig strips U+FEFF)."""
+    return Path(path).read_text(encoding='utf-8-sig')
+
+
+def write_json_file(path: Path, payload: object, *, indent: int | None = 2) -> None:
+    """Write UTF-8 (no BOM) JSON to disk; may contain non-ASCII for human/server files."""
+    path = Path(path)
+    text = json.dumps(payload, ensure_ascii=False, indent=indent)
+    if not text.endswith('\n'):
+        text += '\n'
+    path.write_text(text, encoding='utf-8')
+
+
+def emit_cli_json(payload: object, *, indent: int | None = None) -> None:
+    """Emit machine JSON on stdout as ASCII-only (\\uXXXX) for GBK/cp936 consoles.
+
+    PowerShell ConvertFrom-Json restores real Unicode. Disk JSON must use write_json_file / utf-8.
+    """
+    kwargs: dict = {'ensure_ascii': True}
+    if indent is not None:
+        kwargs['indent'] = indent
+    print(json.dumps(payload, **kwargs), flush=True)
+
+
 def normalize_req_line(line: str) -> str | None:
-    line = line.strip()
+    # Defense in depth: strip BOM even if a caller used plain utf-8.
+    line = line.replace('\ufeff', '').strip()
     if not line or line.startswith('#'):
         return None
     if line.startswith(('-', '--')):
@@ -330,7 +356,7 @@ def normalize_req_line(line: str) -> str | None:
 
 def read_requirements(path: Path) -> list[str]:
     items: list[str] = []
-    for raw in Path(path).read_text(encoding='utf-8').splitlines():
+    for raw in read_text_utf8(path).splitlines():
         item = normalize_req_line(raw)
         if item:
             items.append(item)
@@ -342,7 +368,7 @@ def read_requirements(path: Path) -> list[str]:
 def parse_pip_freeze(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in text.splitlines():
-        line = line.strip()
+        line = line.replace('\ufeff', '').strip()
         if not line or line.startswith('#'):
             continue
         if '==' in line:
@@ -354,11 +380,14 @@ def parse_pip_freeze(text: str) -> dict[str, str]:
 def requirements_satisfied(requirements: list[str], installed: dict[str, str]) -> tuple[bool, list[str]]:
     missing: list[str] = []
     for item in requirements:
+        item = item.replace('\ufeff', '').strip()
         if '==' not in item:
             missing.append(f'non-pinned requirement not supported for reuse check: {item}')
             continue
         name, ver = item.split('==', 1)
         key = name.strip().lower().replace('_', '-')
+        if '\ufeff' in key:
+            raise SystemExit(f'requirement package name contains BOM: {key!r}')
         have = installed.get(key)
         if have != ver.strip():
             missing.append(f'{key}: need {ver.strip()}, have {have or "missing"}')
@@ -379,7 +408,7 @@ def backup_sqlite(source: Path, destination: Path) -> str:
 
 
 def write_json(path: Path, payload: dict) -> None:
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    write_json_file(path, payload, indent=2)
 
 
 def is_path_within(path: Path, root: Path) -> bool:
@@ -555,8 +584,8 @@ def packages_json_to_freeze_map(packages: list) -> dict[str, str]:
     for item in packages or []:
         if not isinstance(item, dict):
             continue
-        name = str(item.get('name') or '').strip().lower().replace('_', '-')
-        ver = str(item.get('version') or '').strip()
+        name = str(item.get('name') or '').replace('\ufeff', '').strip().lower().replace('_', '-')
+        ver = str(item.get('version') or '').replace('\ufeff', '').strip()
         if name and ver:
             out[name] = ver
     return out
@@ -664,7 +693,7 @@ def load_and_validate_probe_file(path: Path, *, expected_probe_id: str, expected
     if not path.is_file():
         raise SystemExit(f'probe result file missing: {path}')
     try:
-        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload = json.loads(read_text_utf8(path))
     except json.JSONDecodeError as exc:
         raise SystemExit(f'invalid probe JSON: {exc}') from exc
     return validate_probe_result_json(
@@ -737,19 +766,19 @@ def migrate_nqd_remote_package_dir_config_text(
 
 def cmd_filter(args: argparse.Namespace) -> int:
     removed = remove_forbidden(Path(args.stage))
-    print(json.dumps({'removed': removed}, ensure_ascii=False))
+    emit_cli_json({'removed': removed})
     return 0
 
 
 def cmd_normalize_lf(args: argparse.Namespace) -> int:
     changed = normalize_linux_text_files(Path(args.stage))
-    print(json.dumps({'changed': changed}, ensure_ascii=False))
+    emit_cli_json({'changed': changed})
     return 0
 
 
 def cmd_manifest(args: argparse.Namespace) -> int:
     out = write_sha256sums(Path(args.stage), args.name)
-    print(out)
+    emit_cli_json({'path': out})
     return 0
 
 
@@ -767,20 +796,20 @@ def cmd_verify_archive(args: argparse.Namespace) -> int:
 
 
 def cmd_resolve_dbs(args: argparse.Namespace) -> int:
-    print(json.dumps(resolve_db_paths(Path(args.env_file), Path(args.deploy_root)), ensure_ascii=False, indent=2))
+    emit_cli_json(resolve_db_paths(Path(args.env_file), Path(args.deploy_root)), indent=2)
     return 0
 
 
 def cmd_compare_reqs(args: argparse.Namespace) -> int:
     reqs = read_requirements(Path(args.requirements))
-    installed = parse_pip_freeze(Path(args.pip_list).read_text(encoding='utf-8'))
+    installed = parse_pip_freeze(read_text_utf8(Path(args.pip_list)))
     ok, missing = requirements_satisfied(reqs, installed)
-    print(json.dumps({'satisfied': ok, 'missing': missing, 'requirements': reqs}, ensure_ascii=False, indent=2))
+    emit_cli_json({'satisfied': ok, 'missing': missing, 'requirements': reqs}, indent=2)
     return 0 if ok else 2
 
 
 def cmd_backup_sqlite(args: argparse.Namespace) -> int:
-    print(backup_sqlite(Path(args.source), Path(args.destination)))
+    emit_cli_json({'path': backup_sqlite(Path(args.source), Path(args.destination))})
     return 0
 
 
@@ -799,27 +828,32 @@ def cmd_safe_rmtree(args: argparse.Namespace) -> int:
 def cmd_write_lf_copy(args: argparse.Namespace) -> int:
     roots = args.root or None
     out = write_lf_copy(Path(args.source), Path(args.destination), roots)
-    print(out)
+    emit_cli_json({'path': out})
     return 0
 
 
 def cmd_resolve_remote_inbox(args: argparse.Namespace) -> int:
     path, migrate, reason = resolve_v2_remote_package_dir(args.current, ssh_user=args.ssh_user)
     paths = nuclear_remote_workspace_paths(args.ssh_user)
-    print(json.dumps({
+    emit_cli_json({
         'path': path,
         'migrate': migrate,
         'reason': reason,
         'deploy_root': paths['root'],
         'scripts': paths['scripts'],
         'probes': paths['probes'],
-    }, ensure_ascii=False))
+    })
     return 0
 
 
 def cmd_migrate_remote_inbox_config(args: argparse.Namespace) -> int:
     src = Path(args.config)
-    original = src.read_text(encoding='utf-8')
+    raw_bytes = src.read_bytes()
+    had_bom = raw_bytes.startswith(b'\xef\xbb\xbf')
+    # utf-8-sig strips BOM for parsing; re-attach a logical BOM so migrate preserves PS1 BOM.
+    original = read_text_utf8(src)
+    if had_bom and not original.startswith('\ufeff'):
+        original = '\ufeff' + original
     paths = nuclear_remote_workspace_paths(args.ssh_user)
     updated, changed = migrate_nqd_remote_package_dir_config_text(
         original,
@@ -829,22 +863,26 @@ def cmd_migrate_remote_inbox_config(args: argparse.Namespace) -> int:
     if args.write:
         if changed and updated != original:
             backup = Path(args.backup) if args.backup else src.with_suffix(src.suffix + '.v2-compat-bak')
-            backup.write_text(original, encoding='utf-8')
-            src.write_text(updated, encoding='utf-8')
-            print(json.dumps({
+            backup.write_bytes(raw_bytes)
+            if updated.startswith('\ufeff'):
+                src.write_bytes(b'\xef\xbb\xbf' + updated[1:].encode('utf-8'))
+            else:
+                src.write_text(updated, encoding='utf-8')
+            emit_cli_json({
                 'changed': True,
                 'backup': str(backup),
                 'path': args.new_value or paths['inbox'],
                 'deploy_root': paths['root'],
-            }, ensure_ascii=False))
+            })
         else:
-            print(json.dumps({
+            emit_cli_json({
                 'changed': False,
                 'path': args.new_value or paths['inbox'],
                 'deploy_root': paths['root'],
-            }, ensure_ascii=False))
+            })
     else:
-        print(updated, end='')
+        # Dry-run prints config body as UTF-8 bytes (not the machine-JSON channel).
+        sys.stdout.buffer.write(updated.encode('utf-8'))
     return 0
 
 
@@ -860,7 +898,7 @@ def cmd_validate_probe_result(args: argparse.Namespace) -> int:
         config_platform=args.config_platform or None,
         requirements_path=req,
     )
-    print(json.dumps(decisions, ensure_ascii=False, indent=2))
+    emit_cli_json(decisions, indent=2)
     return 0
 
 

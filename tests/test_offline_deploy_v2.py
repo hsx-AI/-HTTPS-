@@ -136,6 +136,188 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
 
 
+class EncodingAndCliJsonTests(unittest.TestCase):
+    """UTF-8 BOM requirements + ASCII-safe CLI JSON under GBK stdout."""
+
+    def test_requirements_utf8_bom_and_nobom_parse_identically(self):
+        body = 'fastapi==0.116.1\nuvicorn==0.35.0\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bom = root / 'req-bom.txt'
+            nobom = root / 'req-nobom.txt'
+            bom.write_bytes(b'\xef\xbb\xbf' + body.encode('utf-8'))
+            nobom.write_text(body, encoding='utf-8')
+            a = lib.read_requirements(bom)
+            b = lib.read_requirements(nobom)
+            self.assertEqual(a, b)
+            self.assertEqual(['fastapi==0.116.1', 'uvicorn==0.35.0'], a)
+            for item in a:
+                self.assertNotIn('\ufeff', item)
+            ok, missing = lib.requirements_satisfied(
+                a, {'fastapi': '0.116.1', 'uvicorn': '0.35.0'}
+            )
+            self.assertTrue(ok)
+            self.assertEqual([], missing)
+            # Leading BOM must not create a phantom package name.
+            self.assertFalse(any(x.startswith('\ufeff') or 'feff' in repr(x).lower() for x in a))
+
+    def test_emit_cli_json_is_ascii_only(self):
+        payload = {'note': '核电路径', 'path': '/home/zns/核电 目录/inbox'}
+        text = json.dumps(payload, ensure_ascii=True)
+        text.encode('ascii')  # must not raise
+        self.assertIn('\\u', text)
+        roundtrip = json.loads(text)
+        self.assertEqual('核电路径', roundtrip['note'])
+        self.assertEqual('/home/zns/核电 目录/inbox', roundtrip['path'])
+
+    def test_cli_json_survives_gbk_stdout_and_chinese_paths(self):
+        """Subprocess-only GBK stdout; does not change the parent process encoding."""
+        probe_id = 'nqd-probe-enc-test-001'
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / '核电 工作区' / 'with space'
+            base.mkdir(parents=True)
+            req = base / 'requirements.txt'
+            # Mimic Windows PowerShell 5.1 Set-Content -Encoding UTF8 (BOM).
+            req.write_bytes(b'\xef\xbb\xbffastapi==0.116.1\nuvicorn==0.35.0\n')
+            probe = base / f'{probe_id}.json'
+            payload = {
+                'schema': 'nqd-env-probe-v2',
+                'probe_id': probe_id,
+                'ok': True,
+                'error': None,
+                'created_at': '2026-03-08T15:00:00+08:00',
+                'service_user': 'nuclear-dashboard',
+                'deploy_root': '/srv/nuclear-quality-dashboard',
+                'system_python': {
+                    'version': '3.12.3',
+                    'executable': '/usr/bin/python3',
+                    'machine': 'x86_64',
+                },
+                'venv_python': {
+                    'version': '3.12.3',
+                    'executable': '/srv/nuclear-quality-dashboard/venv/bin/python',
+                    'machine': 'x86_64',
+                },
+                'packages': [
+                    {'name': 'fastapi', 'version': '0.116.1'},
+                    {'name': 'uvicorn', 'version': '0.35.0'},
+                ],
+                'notes': ['只读探测；含中文说明'],
+            }
+            lib.write_json_file(probe, payload)
+
+            runner = base / 'run_under_gbk.py'
+            runner.write_text(
+                '\n'.join([
+                    'import io, sys',
+                    'from pathlib import Path',
+                    f'sys.path.insert(0, {str(ROOT / "deploy")!r})',
+                    'sys.stdout = io.TextIOWrapper(',
+                    '    sys.stdout.buffer, encoding="gbk", errors="strict",',
+                    '    newline="\\n", write_through=True,',
+                    ')',
+                    'import nqd_offline_v2_lib as lib',
+                    'raise SystemExit(lib.main(sys.argv[1:]))',
+                    '',
+                ]),
+                encoding='utf-8',
+            )
+            env = os.environ.copy()
+            # Do not set PYTHONIOENCODING globally for the user; only this child inherits env.
+            env.pop('PYTHONIOENCODING', None)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(runner),
+                    'validate-probe-result',
+                    str(probe),
+                    '--probe-id',
+                    probe_id,
+                    '--python-prefix',
+                    '3.12',
+                    '--config-platform',
+                    'manylinux2014_x86_64',
+                    '--requirements',
+                    str(req),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                env=env,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            # Child printed via GBK; capture as binary-safe then decode latin1/utf-8 from ascii subset.
+            # Since ensure_ascii=True, stdout is ASCII and valid under any decode of the bytes.
+            raw = proc.stdout.encode('utf-8', errors='surrogateescape') if isinstance(proc.stdout, str) else proc.stdout
+            # Re-run capturing bytes to prove GBK console accept ASCII JSON.
+            proc_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(runner),
+                    'validate-probe-result',
+                    str(probe),
+                    '--probe-id',
+                    probe_id,
+                    '--python-prefix',
+                    '3.12',
+                    '--config-platform',
+                    'manylinux2014_x86_64',
+                    '--requirements',
+                    str(req),
+                ],
+                check=False,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(0, proc_b.returncode, proc_b.stderr.decode('utf-8', errors='replace'))
+            out_bytes = proc_b.stdout
+            out_bytes.decode('ascii')  # machine JSON must be ASCII-only
+            out_bytes.decode('gbk')  # and therefore printable on GBK console
+            decisions = json.loads(out_bytes.decode('ascii'))
+            self.assertEqual(probe_id, decisions['probe_id'])
+            self.assertTrue(decisions['deps']['satisfied'])
+            self.assertEqual(2, decisions['deps']['requirement_count'])
+            for name in decisions['packages_freeze']:
+                self.assertNotIn('\ufeff', name)
+
+            # Chinese + spaces path round-trip via resolve/migrate machine JSON.
+            cfg = base / '离线 配置.conf.ps1'
+            cfg.write_bytes(
+                b'\xef\xbb\xbf'
+                + "$NqdRemotePackageDir = '/tmp'\n$NqdSshUser = 'zns'\n".encode('utf-8')
+            )
+            proc_m = subprocess.run(
+                [
+                    sys.executable,
+                    str(runner),
+                    'migrate-remote-inbox-config',
+                    str(cfg),
+                    '--ssh-user',
+                    'zns',
+                    '--write',
+                    '--backup',
+                    str(base / 'bak.conf.ps1'),
+                ],
+                check=False,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(0, proc_m.returncode, proc_m.stderr.decode('utf-8', errors='replace'))
+            proc_m.stdout.decode('ascii')
+            mig = json.loads(proc_m.stdout.decode('ascii'))
+            self.assertTrue(mig['changed'])
+            self.assertEqual('/home/zns/nqd-deploy/inbox', mig['path'])
+            # Backup path may contain Chinese/spaces; ASCII JSON still round-trips the real path.
+            restored_backup = mig['backup']
+            self.assertTrue(Path(restored_backup).is_file())
+            self.assertIn('核电', restored_backup)
+            self.assertIn(' ', str(base))
+            self.assertTrue(str(base) in restored_backup or Path(restored_backup).parent == base)
+            cfg_text = lib.read_text_utf8(cfg)
+            self.assertIn("/home/zns/nqd-deploy/inbox", cfg_text)
+
+
 class MigrationAndBackupTests(unittest.TestCase):
     def test_plan_is_readonly_and_migrate_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -580,6 +762,12 @@ class SshProbeAndConfigCompatTests(unittest.TestCase):
         self.assertIn('migrate-remote-inbox-config', helpers)
         self.assertIn(r"\.py$", helpers)  # refuses launching .py as FilePath
         self.assertNotIn('if ($null -eq $code) { $code = 0 }', helpers)
+        lib_src = (ROOT / 'deploy/nqd_offline_v2_lib.py').read_text(encoding='utf-8')
+        self.assertIn('def emit_cli_json', lib_src)
+        self.assertIn("ensure_ascii': True", lib_src.replace('"', "'"))
+        self.assertIn("encoding='utf-8-sig'", lib_src)
+        self.assertIn('def read_requirements', lib_src)
+        self.assertRegex(lib_src, r"read_text_utf8\(path\)|encoding='utf-8-sig'")
         self.assertIn('[ref]$Result', text)
         self.assertIn('-Result ([ref]$probeSummary)', text)
         self.assertNotIn('$script:NqdProbeSummary = Invoke-RemoteProbe', text)

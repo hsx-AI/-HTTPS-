@@ -97,7 +97,7 @@ rest = args[1:]
 
 def emit(obj, code=0):
     print("status: about to emit json", flush=True)
-    print(json.dumps(obj, ensure_ascii=False), flush=True)
+    print(json.dumps(obj, ensure_ascii=True), flush=True)
     print("status: done", flush=True)
     sys.exit(code)
 
