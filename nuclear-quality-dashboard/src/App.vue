@@ -64,6 +64,16 @@ const overview = ref({
   unitStats: [],
   meta: {},
 })
+const intranetDocMonitor = ref({
+  ok: false,
+  configured: false,
+  status: 'unconfigured',
+  message: '尚未加载',
+  windowDays: 7,
+  events: [],
+  fileCount: 0,
+  lastSuccessAt: null,
+})
 
 const ledger = ref({ total: 0, page: 1, pageSize: 15, items: [] })
 const trace = ref({ pipeline: [], inProgress: [], recentChanges: [] })
@@ -124,6 +134,20 @@ async function loadFilters() {
 
 async function loadOverview() {
   overview.value = await api.overview(commonParams())
+  try {
+    intranetDocMonitor.value = await api.intranetDocMonitor()
+  } catch (err) {
+    intranetDocMonitor.value = {
+      ok: false,
+      configured: false,
+      status: 'error',
+      message: err?.message || '内网文档监控区域暂时无法读取',
+      windowDays: 7,
+      events: [],
+      fileCount: 0,
+      lastSuccessAt: null,
+    }
+  }
 }
 
 let ledgerRequest = 0, traceRequest = 0
@@ -411,6 +435,46 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="chart-footnote">{{ overview.companyFootnote }}</div>
+          </article>
+        </section>
+
+        <section class="intranet-doc-grid" aria-label="内网文档名称变更">
+          <article class="panel plans-panel intranet-doc-panel">
+            <div class="panel-heading plans-heading">
+              <div>
+                <h2>内网文档名称变更（近{{ intranetDocMonitor.windowDays || 7 }}天）</h2>
+                <p>{{ intranetDocMonitor.message || '读取监控结果' }}</p>
+              </div>
+              <span class="panel-kicker">{{ (intranetDocMonitor.events || []).length }} 条</span>
+            </div>
+            <div class="intranet-doc-meta">
+              <span>最近成功采集：{{ formatDetectedAt(intranetDocMonitor.lastSuccessAt) || '尚无' }}</span>
+              <span>状态：{{ intranetDocMonitor.status || 'unknown' }}</span>
+              <span>监控文件数：{{ intranetDocMonitor.fileCount || 0 }}</span>
+            </div>
+            <div class="table-scroll intranet-doc-table-wrap">
+              <table class="dense-table intranet-doc-table">
+                <thead>
+                  <tr>
+                    <th>检测时间</th>
+                    <th>文件夹路径</th>
+                    <th>原文件名称</th>
+                    <th>新文件名称</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(item, index) in (intranetDocMonitor.events || [])" :key="`${item.detectedAt}-${item.oldName}-${item.newName}-${index}`">
+                    <td class="muted-cell date-cell">{{ formatDetectedAt(item.detectedAt) }}</td>
+                    <td class="wrap-cell">{{ item.folderPath || '—' }}</td>
+                    <td class="wrap-cell">{{ item.oldName || '—' }}</td>
+                    <td class="wrap-cell">{{ item.newName || '—' }}</td>
+                  </tr>
+                  <tr v-if="!(intranetDocMonitor.events || []).length">
+                    <td colspan="4" class="empty-cell">{{ intranetDocMonitor.message || '近 7 天暂无名称变更' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </article>
         </section>
 

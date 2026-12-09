@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily intranet document name monitor for Nuclear Quality Dashboard
+Requires=nqd-intranet-doc-monitor.service
+
+[Timer]
+# Beijing time 08:00 by default; unit sets TZ=Asia/Shanghai on the service.
+OnCalendar=*-*-* 08:00:00
+Persistent=true
+Unit=nqd-intranet-doc-monitor.service
+AccuracySec=1min
+RandomizedDelaySec=3min
+
+[Install]
+WantedBy=timers.target

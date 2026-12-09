@@ -35,7 +35,7 @@ NQD_V2_LEGACY_INBOXES = (
 )
 
 TEXT_LF_SUFFIXES = {
-    '.sh', '.py', '.service', '.conf', '.example', '.txt', '.json', '.md', '.yml', '.yaml', '.toml', '.ini',
+    '.sh', '.py', '.service', '.timer', '.conf', '.example', '.txt', '.json', '.md', '.yml', '.yaml', '.toml', '.ini',
 }
 TEXT_LF_NAMES = {
     'META.json', 'SHA256SUMS', 'DEPENDENCIES.json', 'CHECK_REPORT.json', 'requirements.txt',
@@ -47,11 +47,18 @@ REQUIRED_STAGE_RELATIVE = (
     'dashboard_api/main.py',
     'dashboard_api/requirements.txt',
     'dashboard_api/migrations.py',
+    'dashboard_api/intranet_doc_monitor/__init__.py',
+    'dashboard_api/intranet_doc_monitor/__main__.py',
     'nuclear-quality-dashboard/dist/index.html',
     'deploy/update-linux-offline-v2.sh',
     'deploy/nqd_offline_v2_lib.py',
     'deploy/nuclear-quality-dashboard-api.service',
     'deploy/nuclear-quality-dashboard.nginx.conf',
+    'deploy/nqd-intranet-doc-monitor.service',
+    'deploy/nqd-intranet-doc-monitor.timer',
+    'deploy/nqd-intranet-doc-monitor.env.example',
+    'deploy/configure-nqd-intranet-doc-monitor.sh',
+    'deploy/install-nqd-intranet-doc-monitor-units.sh',
 )
 BLOCKED_BASENAMES = {
     'atrust_config.json',
@@ -266,6 +273,9 @@ def verify_archive(package: Path, release_name: str) -> None:
         f'{release_name}/dashboard_api/main.py',
         f'{release_name}/dashboard_api/requirements.txt',
         f'{release_name}/dashboard_api/migrations.py',
+        f'{release_name}/dashboard_api/intranet_doc_monitor/__init__.py',
+        f'{release_name}/deploy/nqd-intranet-doc-monitor.service',
+        f'{release_name}/deploy/nqd-intranet-doc-monitor.timer',
         f'{release_name}/nuclear-quality-dashboard/dist/index.html',
         f'{release_name}/deploy/update-linux-offline-v2.sh',
         f'{release_name}/deploy/nqd_offline_v2_lib.py',
@@ -304,14 +314,17 @@ def resolve_db_paths(env_file: Path, deploy_root: Path) -> dict[str, str]:
     ecs = env.get('ECS_DB_PATH') or str(Path(deploy_root) / 'data' / 'ecs_documents.db')
     cgn = env.get('CGN_DB_PATH') or str(Path(ecs).parent / 'cgn_documents.db')
     catalog = env.get('PLAN_CATALOG_PATH') or str(Path(ecs).parent / 'quality_plan_catalog.db')
+    intranet = env.get('NQD_INTRANET_DOC_MONITOR_DB') or str(Path(ecs).parent / 'intranet_document_monitor.db')
     out = {
         'ECS_DB_PATH': ecs,
         'CGN_DB_PATH': cgn,
         'PLAN_CATALOG_PATH': catalog,
+        'NQD_INTRANET_DOC_MONITOR_DB': intranet,
         'PLAN_CATALOG_PATH_FROM_ENV': 'PLAN_CATALOG_PATH' in env,
         'CGN_DB_PATH_FROM_ENV': 'CGN_DB_PATH' in env,
+        'NQD_INTRANET_DOC_MONITOR_DB_FROM_ENV': 'NQD_INTRANET_DOC_MONITOR_DB' in env,
     }
-    for key in ('ECS_DB_PATH', 'CGN_DB_PATH', 'PLAN_CATALOG_PATH'):
+    for key in ('ECS_DB_PATH', 'CGN_DB_PATH', 'PLAN_CATALOG_PATH', 'NQD_INTRANET_DOC_MONITOR_DB'):
         if not Path(out[key]).is_absolute():
             raise SystemExit(f'{key} must resolve to an absolute path, got {out[key]!r}')
     return out

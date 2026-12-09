@@ -95,13 +95,49 @@ def migrate(path: Path | None = None, backup_dir: Path | None = None) -> dict:
     return {'applied': [version for version, _, _ in pending], 'backup': str(backup) if backup else None, 'path': str(path)}
 
 
+def plan_all(catalog_path: Path | None = None) -> dict:
+    """Read-only plan for catalog plus intranet monitor DB (separate files)."""
+    from .intranet_doc_monitor import store as intranet_store
+
+    return {
+        'catalog': plan(catalog_path),
+        'intranetMonitor': intranet_store.plan(),
+        'notes': 'AE/CGN snapshot DBs are never migrated. Intranet monitor DB is independent.',
+    }
+
+
+def migrate_all(backup_dir: Path | None = None) -> dict:
+    """Apply pending catalog and intranet-monitor migrations. Idempotent per DB."""
+    from .intranet_doc_monitor import store as intranet_store
+
+    catalog_result = migrate(backup_dir=backup_dir)
+    intranet_result = intranet_store.migrate(backup_dir=backup_dir)
+    return {'catalog': catalog_result, 'intranetMonitor': intranet_result}
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == '--plan':
         target = Path(sys.argv[2]) if len(sys.argv) > 2 else None
-        print(json.dumps(plan(target), ensure_ascii=False, indent=2), flush=True)
+        # Keep catalog fields when a path is passed (deploy --check), and attach intranet plan.
+        if target is not None:
+            payload = plan(target)
+            from .intranet_doc_monitor import store as intranet_store
+
+            payload = {**payload, 'intranetMonitor': intranet_store.plan()}
+            print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+            return
+        print(json.dumps(plan_all(), ensure_ascii=False, indent=2), flush=True)
         return
-    result = migrate(backup_dir=Path(os.environ['NQD_BACKUP_DIR']) if os.environ.get('NQD_BACKUP_DIR') else None)
-    print(f"数据库升级：{result['path']}；迁移 {result['applied'] or '无'}；备份 {result['backup'] or '无需'}", flush=True)
+    backup = Path(os.environ['NQD_BACKUP_DIR']) if os.environ.get('NQD_BACKUP_DIR') else None
+    result = migrate_all(backup_dir=backup)
+    catalog_result = result['catalog']
+    intranet_result = result['intranetMonitor']
+    print(
+        f"数据库升级：catalog={catalog_result['path']} 迁移 {catalog_result['applied'] or '无'}；"
+        f"intranet={intranet_result['path']} 迁移 {intranet_result['applied'] or '无'}；"
+        f"备份 catalog={catalog_result['backup'] or '无需'} intranet={intranet_result['backup'] or '无需'}",
+        flush=True,
+    )
 
 
 if __name__ == '__main__':

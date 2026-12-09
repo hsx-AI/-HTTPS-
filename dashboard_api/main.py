@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 
 from . import activity, queries, catalog, pdf_catalog, pdf_comparison
 from .db import resolve_db_path, SOURCES, active_source, available_sources
+from .intranet_doc_monitor import get_overview_section as intranet_doc_overview
 
 
 app = FastAPI(title="核电质量计划看板 API", version="1.0.0")
@@ -168,6 +169,30 @@ def overview(
     period: str = Query("全部"),
 ) -> dict:
     return queries.get_overview(project, group, period)
+
+
+@app.get("/api/intranet-doc-monitor")
+def intranet_doc_monitor_section() -> dict:
+    """Name-change monitor panel. Isolated: failures must not break overview/AE/CGN.
+
+    Does not run the collector. Response must never include credentials/cookies/tokens.
+    """
+    try:
+        payload = intranet_doc_overview()
+    except Exception as exc:
+        payload = {
+            'ok': False,
+            'configured': False,
+            'status': 'error',
+            'message': f'内网文档监控接口异常：{exc}',
+            'windowDays': 7,
+            'events': [],
+            'fileCount': 0,
+            'lastSuccessAt': None,
+        }
+    banned = {'account', 'password', 'token', 'cookie', 'authorization',
+              'NQD_INTRANET_DOC_ACCOUNT', 'NQD_INTRANET_DOC_PASSWORD'}
+    return {key: value for key, value in payload.items() if key not in banned}
 
 
 @app.get("/api/activity")

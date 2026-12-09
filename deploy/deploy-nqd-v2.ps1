@@ -438,7 +438,12 @@ function New-ReleasePackageV2 {
     'deploy-nqd-v2.ps1',
     'install-nqd-windows-v2.ps1',
     'update-linux-offline.sh',
-    'update-linux.sh'
+    'update-linux.sh',
+    'nqd-intranet-doc-monitor.service',
+    'nqd-intranet-doc-monitor.timer',
+    'nqd-intranet-doc-monitor.env.example',
+    'configure-nqd-intranet-doc-monitor.sh',
+    'install-nqd-intranet-doc-monitor-units.sh'
   )
   foreach ($file in $deployFiles) {
     $src = Join-Path $Repo "deploy\$file"

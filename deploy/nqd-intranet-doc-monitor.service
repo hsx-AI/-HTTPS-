@@ -1,0 +1,24 @@
+[Unit]
+Description=Nuclear Quality Dashboard intranet document name monitor (oneshot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nuclear-dashboard
+Group=nuclear-dashboard
+WorkingDirectory=/srv/nuclear-quality-dashboard/app
+# Main board env (DB paths etc.) plus dedicated monitor credentials — never bake secrets into the unit.
+EnvironmentFile=-/etc/nuclear-quality-dashboard.env
+EnvironmentFile=-/etc/nqd-intranet-doc-monitor.env
+Environment=TZ=Asia/Shanghai
+Environment=NQD_INTRANET_DOC_MONITOR_DB=/srv/nuclear-quality-dashboard/data/intranet_document_monitor.db
+Environment=NQD_INTRANET_DOC_MONITOR_ENV=/etc/nqd-intranet-doc-monitor.env
+Environment=PYTHONPATH=/srv/nuclear-quality-dashboard/app
+ExecStart=/srv/nuclear-quality-dashboard/venv/bin/python -m dashboard_api.intranet_doc_monitor --once
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -120,6 +120,24 @@ h1 { margin: 0; color: #20334a; font-size: clamp(22px, 1.8vw, 29px); line-height
 .bar-row strong { color: #31485e; font-size: 12px; text-align: right; }
 .chart-footnote { margin-top: 17px; color: #a1afbc; font-size: 10px; }
 
+.intranet-doc-grid { margin-top: 16px; }
+.intranet-doc-panel { min-height: 220px; }
+.intranet-doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  margin: 4px 0 10px;
+  color: #7a8d9c;
+  font-size: 12px;
+}
+.intranet-doc-table-wrap { max-height: 320px; overflow: auto; }
+.intranet-doc-table .wrap-cell {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
+  vertical-align: top;
+}
 .activity-grid { margin-top: 16px; }
 .activity-panel { min-height: 363px; display: flex; flex-direction: column; }
 .activity-table-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; margin-top: 4px; }

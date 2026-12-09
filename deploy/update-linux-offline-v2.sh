@@ -19,6 +19,8 @@ rollback_dir=''
 extract_root=''
 candidate_venv=''
 lock_fd=''
+monitor_timer_paused=0
+monitor_timer_was_enabled=0
 
 fail() {
   printf '离线部署 V2 失败 [%s]：%s\n' "$step" "$*" >&2
@@ -260,6 +262,36 @@ cleanup_temps() {
     safe_rm_rf "$candidate_venv"
   fi
 }
+pause_intranet_doc_monitor() {
+  # Stop timer first so no new oneshot starts during backup/migrate/cutover.
+  monitor_timer_paused=0
+  monitor_timer_was_enabled=0
+  if systemctl cat nqd-intranet-doc-monitor.timer >/dev/null 2>&1; then
+    if systemctl is-enabled --quiet nqd-intranet-doc-monitor.timer 2>/dev/null; then
+      monitor_timer_was_enabled=1
+    fi
+    systemctl stop nqd-intranet-doc-monitor.timer >/dev/null 2>&1 || true
+    systemctl stop nqd-intranet-doc-monitor.service >/dev/null 2>&1 || true
+    monitor_timer_paused=1
+    printf '已暂停 nqd-intranet-doc-monitor.timer/service，避免升级期间与采集重叠。\n'
+  fi
+}
+
+restore_intranet_doc_monitor_timer() {
+  # After failed cutover: restore prior enablement. Do not invent a new enable if it was off.
+  if [[ ${monitor_timer_paused:-0} -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ${monitor_timer_was_enabled:-0} -eq 1 ]]; then
+    systemctl enable nqd-intranet-doc-monitor.timer >/dev/null 2>&1 || true
+    systemctl start nqd-intranet-doc-monitor.timer >/dev/null 2>&1 || true
+    printf '已按升级前状态恢复 nqd-intranet-doc-monitor.timer（enabled）。\n' >&2
+  else
+    systemctl disable --now nqd-intranet-doc-monitor.timer >/dev/null 2>&1 || true
+    printf '升级前 timer 未启用；失败后保持 disabled。\n' >&2
+  fi
+}
+
 on_error() {
   local code=${1:-$?}
   trap - ERR
@@ -275,8 +307,10 @@ on_error() {
       fi
       systemctl restart "$DEPLOY_SERVICE" || true
     fi
+    restore_intranet_doc_monitor_timer
     printf '数据库如需恢复：先 systemctl stop %s，再从 %s/backups 选用升级前快照覆盖对应库，确认属主后 systemctl start。代码恢复不等于数据库已恢复。\n' \
       "${DEPLOY_SERVICE:-服务}" "${DEPLOY_ROOT:-/srv/nuclear-quality-dashboard}" >&2
+    printf '内网文档监控：timer/service 已按升级前启用状态尝试恢复；凭据文件 /etc/nqd-intranet-doc-monitor.env 不会被部署覆盖。\n' >&2
   fi
   cleanup_temps
   exit "$code"
@@ -391,6 +425,12 @@ grep -Fq "WorkingDirectory=$DEPLOY_ROOT/app" "$payload/deploy/nuclear-quality-da
 grep -Fq "ExecStart=$DEPLOY_ROOT/venv/bin/uvicorn" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd venv 路径与 DEPLOY_ROOT 不一致'
 grep -Fq "User=$DEPLOY_SERVICE_USER" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd 用户与配置不一致'
 grep -Fq "EnvironmentFile=$DEPLOY_ENV_FILE" "$payload/deploy/nuclear-quality-dashboard-api.service" || fail '包内 systemd EnvironmentFile 与配置不一致'
+[[ -f $payload/deploy/nqd-intranet-doc-monitor.service ]] || fail '发布包缺少 nqd-intranet-doc-monitor.service'
+[[ -f $payload/deploy/nqd-intranet-doc-monitor.timer ]] || fail '发布包缺少 nqd-intranet-doc-monitor.timer'
+[[ -f $payload/deploy/install-nqd-intranet-doc-monitor-units.sh ]] || fail '发布包缺少 install-nqd-intranet-doc-monitor-units.sh'
+[[ -f $payload/dashboard_api/intranet_doc_monitor/__main__.py ]] || fail '发布包缺少 intranet_doc_monitor 采集模块'
+grep -Fq 'Type=oneshot' "$payload/deploy/nqd-intranet-doc-monitor.service" || fail '内网文档监控 service 应为 oneshot'
+grep -Fq 'OnCalendar=' "$payload/deploy/nqd-intranet-doc-monitor.timer" || fail '内网文档监控 timer 缺少 OnCalendar'
 grep -Fq "root $DEPLOY_ROOT/web/dist;" "$payload/deploy/nuclear-quality-dashboard.nginx.conf" || fail '包内 Nginx root 与 DEPLOY_ROOT 不一致'
 # Live unit/site must still point at the stable paths (V2 will not rewrite them).
 grep -Fq "WorkingDirectory=$DEPLOY_ROOT/app" "$DEPLOY_SERVICE_FILE" || fail '线上 systemd WorkingDirectory 已偏离稳定路径，停止以免破坏现网'
@@ -402,9 +442,10 @@ db_json=$("$DEPLOY_PYTHON" "$LIB" resolve-dbs "$DEPLOY_ENV_FILE" "$DEPLOY_ROOT")
 ECS_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["ECS_DB_PATH"])' <<<"$db_json")
 CGN_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["CGN_DB_PATH"])' <<<"$db_json")
 PLAN_CATALOG_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH"])' <<<"$db_json")
+INTRANET_DOC_MONITOR_DB=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["NQD_INTRANET_DOC_MONITOR_DB"])' <<<"$db_json")
 PLAN_FROM_ENV=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH_FROM_ENV"])' <<<"$db_json")
 # Protect all business DB basenames under data/.
-for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH"; do
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$INTRANET_DOC_MONITOR_DB"; do
   case $db in
     "$DEPLOY_ROOT"/data/*) ;;
     *) printf '警告：业务库不在 %s/data 下：%s\n' "$DEPLOY_ROOT" "$db" >&2 ;;
@@ -462,10 +503,10 @@ if [[ $deps_ok -eq 0 ]]; then
   runuser -u "$DEPLOY_SERVICE_USER" -- "$DEPLOY_PYTHON" -m venv "$candidate_venv"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip install --no-index --find-links="$payload/python-wheels" -r "$payload/dashboard_api/requirements.txt"
   runuser -u "$DEPLOY_SERVICE_USER" -- "$candidate_venv/bin/python" -m pip check
-  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$candidate_venv/bin/python" -c 'import pdfplumber; from dashboard_api.main import app'
+  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$candidate_venv/bin/python" -c 'import pdfplumber; import Crypto; import requests; from dashboard_api.main import app; from dashboard_api.intranet_doc_monitor import get_overview_section'
 else
   step='复用现有虚拟环境并做导入探活'
-  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$DEPLOY_ROOT/venv/bin/python" -c 'import pdfplumber; from dashboard_api.main import app'
+  runuser -u "$DEPLOY_SERVICE_USER" -- env PYTHONPATH="$payload" "$DEPLOY_ROOT/venv/bin/python" -c 'import pdfplumber; import Crypto; import requests; from dashboard_api.main import app; from dashboard_api.intranet_doc_monitor import get_overview_section'
 fi
 
 step='迁移条件预检（只读，不执行迁移）'
@@ -478,7 +519,8 @@ runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
 check_report="$DEPLOY_ROOT/deploy-inbox/last-check-report.json"
 "$DEPLOY_PYTHON" - "$check_report" "$payload/.deps-compare.json" "$payload/.migration-plan.json" \
   "$MODE" "$PACKAGE" "$COMMIT" "$REVISION" "$server_py_full" "$venv_action" \
-  "$PLAN_CATALOG_PATH" "$PLAN_FROM_ENV" "$ECS_DB_PATH" "$CGN_DB_PATH" "$DEPLOY_ROOT" <<'PY'
+  "$PLAN_CATALOG_PATH" "$PLAN_FROM_ENV" "$ECS_DB_PATH" "$CGN_DB_PATH" "$DEPLOY_ROOT" \
+  "$INTRANET_DOC_MONITOR_DB" <<'PY'
 import json, pathlib, sys
 report_path = pathlib.Path(sys.argv[1])
 deps = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
@@ -495,6 +537,7 @@ payload = {
   'plan_catalog_from_env': sys.argv[11] == 'True',
   'ecs_db_path': sys.argv[12],
   'cgn_db_path': sys.argv[13],
+  'intranet_doc_monitor_db': sys.argv[15],
   'deps_compare': deps,
   'migration_plan': migration_plan,
   'live_paths_are_symlinks': {
@@ -503,8 +546,9 @@ payload = {
     'venv': (deploy_root / 'venv').is_symlink(),
   },
   'notes': [
-    '--check does not update live app/dist/venv, does not migrate DBs, does not restart services.',
+    '--check does not update live app/dist/venv, does not migrate DBs, does not restart services, does not enable timers.',
     'Code rollback is separate from database restore.',
+    'Intranet monitor credentials in /etc/nqd-intranet-doc-monitor.env are never overwritten by deploy.',
   ],
 }
 report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -546,9 +590,11 @@ protect_data() {
   [[ -d $data_dir ]] || return 0
   local f
   for f in ecs_documents.db cgn_documents.db quality_plan_catalog.db \
+           intranet_document_monitor.db \
            ecs_documents.db-wal ecs_documents.db-shm \
            cgn_documents.db-wal cgn_documents.db-shm \
            quality_plan_catalog.db-wal quality_plan_catalog.db-shm \
+           intranet_document_monitor.db-wal intranet_document_monitor.db-shm \
            sync_status.json; do
     [[ -e $data_dir/$f ]] || continue
     chmod u+w "$data_dir/$f" 2>/dev/null || true
@@ -584,7 +630,7 @@ step='备份业务数据库（SQLite backup API，处理 WAL）'
 stamp=$(date +%Y%m%d-%H%M%S)
 backup_dir="$DEPLOY_ROOT/backups/pre-apply-$stamp-$REVISION"
 mkdir -m 700 "$backup_dir"
-for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH"; do
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$INTRANET_DOC_MONITOR_DB"; do
   if [[ -f $db ]]; then
     base=$(basename "$db")
     "$DEPLOY_PYTHON" "$stage/deploy/nqd_offline_v2_lib.py" backup-sqlite "$db" "$backup_dir/$base"
@@ -592,7 +638,10 @@ for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH"; do
 done
 chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$DEPLOY_ROOT/backups"
 
-step='停止服务并切换程序（原地更新稳定路径，不改 systemd/Nginx 文件）'
+step='暂停内网文档监控定时采集（避免与备份/迁移/切换重叠）'
+pause_intranet_doc_monitor
+
+step='停止服务并切换程序（原地更新稳定路径，不改 API/Nginx 单元文件）'
 cutover=1
 systemctl stop "$DEPLOY_SERVICE"
 
@@ -632,14 +681,22 @@ fi
 chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" \
   "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/venv"
 
-step='执行版本化迁移（仅清单库；不改采集快照库结构）'
+step='执行版本化迁移（清单库 + 内网文档监控库；不改 AE/CGN 快照结构）'
 runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
   PYTHONPATH="$DEPLOY_ROOT/app" \
   PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" \
   ECS_DB_PATH="$ECS_DB_PATH" \
   CGN_DB_PATH="$CGN_DB_PATH" \
+  NQD_INTRANET_DOC_MONITOR_DB="$INTRANET_DOC_MONITOR_DB" \
   NQD_BACKUP_DIR="$backup_dir" \
   "$DEPLOY_ROOT/venv/bin/python" -m dashboard_api.migrations
+
+step='安装核电专用内网文档监控单元与稳定助手脚本（不改 API/Nginx 单元，不覆盖凭据）'
+# Installs units to /etc/systemd/system and helpers to $DEPLOY_ROOT/app/deploy/.
+# Re-enables timer after pause; credentials file is never overwritten.
+DEPLOY_ROOT="$DEPLOY_ROOT" DEPLOY_SERVICE_USER="$DEPLOY_SERVICE_USER" \
+  bash "$stage/deploy/install-nqd-intranet-doc-monitor-units.sh"
+monitor_timer_paused=0
 
 step='重启并验收'
 systemctl start "$DEPLOY_SERVICE"

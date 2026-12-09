@@ -45,6 +45,8 @@ def _minimal_stage(stage: Path, *, with_crlf_script: bool = False) -> Path:
     _write(stage / 'dashboard_api/main.py', 'app = "ok"\n')
     _write(stage / 'dashboard_api/requirements.txt', 'fastapi==0.116.1\n')
     _write(stage / 'dashboard_api/migrations.py', 'MIGRATIONS = []\n')
+    _write(stage / 'dashboard_api/intranet_doc_monitor/__init__.py', 'def get_overview_section():\n    return {}\n')
+    _write(stage / 'dashboard_api/intranet_doc_monitor/__main__.py', 'print("ok")\n')
     _write(stage / 'nuclear-quality-dashboard/dist/index.html', '<div id="app"></div><script src="./assets/app.js"></script>\n')
     _write(stage / 'nuclear-quality-dashboard/dist/assets/app.js', 'console.log(1)\n')
     script = '#!/usr/bin/env bash\necho v2\n'
@@ -55,6 +57,11 @@ def _minimal_stage(stage: Path, *, with_crlf_script: bool = False) -> Path:
     shutil.copy2(ROOT / 'deploy/nqd_offline_v2_lib.py', stage / 'deploy/nqd_offline_v2_lib.py')
     _write(stage / 'deploy/nuclear-quality-dashboard-api.service', 'WorkingDirectory=/srv/nuclear-quality-dashboard/app\n')
     _write(stage / 'deploy/nuclear-quality-dashboard.nginx.conf', 'root /srv/nuclear-quality-dashboard/web/dist;\n')
+    _write(stage / 'deploy/nqd-intranet-doc-monitor.service', '[Service]\nType=oneshot\n')
+    _write(stage / 'deploy/nqd-intranet-doc-monitor.timer', '[Timer]\nOnCalendar=*-*-* 08:00:00\n')
+    _write(stage / 'deploy/nqd-intranet-doc-monitor.env.example', 'NQD_INTRANET_DOC_ACCOUNT=\n')
+    _write(stage / 'deploy/configure-nqd-intranet-doc-monitor.sh', '#!/bin/bash\necho configure\n')
+    _write(stage / 'deploy/install-nqd-intranet-doc-monitor-units.sh', '#!/bin/bash\necho install\n')
     _dummy_wheel(stage / 'python-wheels/example-0.0.1-py3-none-any.whl')
     _write(stage / 'DEPENDENCIES.json', json.dumps({'wheel_count': 1}))
     _write(stage / 'META.json', json.dumps({
@@ -134,6 +141,7 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['PLAN_CATALOG_PATH'], '/srv/nuclear-quality-dashboard/data/quality_plan_catalog.db')
             self.assertFalse(resolved['PLAN_CATALOG_PATH_FROM_ENV'])
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
+            self.assertEqual(resolved['NQD_INTRANET_DOC_MONITOR_DB'], '/srv/nuclear-quality-dashboard/data/intranet_document_monitor.db')
 
 
 class WslWheelCacheStagingTests(unittest.TestCase):
