@@ -47,7 +47,6 @@ def extract(payload: bytes) -> dict:
                         header_positions = [i for i, row in enumerate(extracted) if is_header(row)]
                         if not header_positions:
                             continue
-                        # The line and text strategies can find the same table. Use its first reliable match.
                         if matched:
                             raise ValueError(f'第 {page_number} 页发现多张指定表头的表格，请人工核对')
                         matched = True
@@ -94,10 +93,48 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         FOREIGN KEY (batch_id) REFERENCES pdf_catalog_batches(id))''')
 
 
+def _normalize_row_values(values) -> list[str]:
+    if not isinstance(values, list) or len(values) != len(HEADERS):
+        raise ValueError('每行必须包含完整的 11 列')
+    return ['' if cell is None else str(cell) for cell in values]
+
+
 def save(extracted: dict, filename: str) -> dict:
-    rows = extracted['rows']
-    if not rows or len(rows) != extracted['rowCount']:
+    """Persist an extract() result as a new batch (re-parse path; prefer save_from_preview for edits)."""
+    return save_from_preview({
+        'filename': filename,
+        'headers': extracted.get('headers') or HEADERS,
+        'rows': extracted['rows'],
+        'matchedPages': extracted['matchedPages'],
+        'totalPages': extracted['totalPages'],
+    })
+
+
+def save_from_preview(payload: dict) -> dict:
+    """Save user-confirmed (possibly edited) preview rows as a new independent batch."""
+    filename = Path(str(payload.get('filename') or '清单.pdf')).name[:255]
+    rows_in = payload.get('rows') or []
+    if not rows_in:
         raise ValueError('PDF 清单数据不完整')
+    matched_pages = payload.get('matchedPages') or []
+    try:
+        total_pages = int(payload.get('totalPages') or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('PDF 页数无效') from exc
+    prepared = []
+    for i, row in enumerate(rows_in, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f'第 {i} 行格式无效')
+        values = _normalize_row_values(row.get('values'))
+        try:
+            page = int(row.get('page') or 0)
+            table_row = int(row.get('tableRow') or i)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'第 {i} 行页码无效') from exc
+        prepared.append((i, page, table_row, values))
+    if len(prepared) > MAX_ROWS:
+        raise ValueError('清单最多支持 10000 条记录')
+
     path = catalog_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     imported_at = datetime.now().astimezone().isoformat(timespec='seconds')
@@ -105,26 +142,64 @@ def save(extracted: dict, filename: str) -> dict:
         ensure_schema(conn)
         cursor = conn.execute(
             'INSERT INTO pdf_catalog_batches (filename, imported_at, matched_pages, total_pages, row_count) VALUES (?, ?, ?, ?, ?)',
-            (Path(filename).name[:255], imported_at, json.dumps(extracted['matchedPages']), extracted['totalPages'], len(rows)),
+            (filename, imported_at, json.dumps(matched_pages), total_pages, len(prepared)),
         )
         batch_id = cursor.lastrowid
         conn.executemany(
             'INSERT INTO pdf_catalog_rows (batch_id, row_index, page_number, table_row, values_json) VALUES (?, ?, ?, ?, ?)',
-            [(batch_id, i, row['page'], row['tableRow'], json.dumps(row['values'], ensure_ascii=False)) for i, row in enumerate(rows, 1)],
+            [(batch_id, idx, page, table_row, json.dumps(values, ensure_ascii=False)) for idx, page, table_row, values in prepared],
         )
-    return {'batchId': batch_id, 'importedAt': imported_at, 'rowCount': len(rows), 'matchedPages': extracted['matchedPages']}
+    return {
+        'batchId': batch_id,
+        'importedAt': imported_at,
+        'rowCount': len(prepared),
+        'matchedPages': matched_pages,
+        'filename': filename,
+    }
 
 
-def latest(page: int = 1, page_size: int = 50) -> dict:
-    empty = {'headers': HEADERS, 'batch': None, 'rows': [], 'total': 0, 'page': page, 'pageSize': page_size}
+def list_batches() -> dict:
     path = catalog_path()
+    empty = {'batches': [], 'total': 0}
     if not path.exists():
         return empty
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pdf_catalog_batches'").fetchone():
             return empty
-        batch = conn.execute('SELECT * FROM pdf_catalog_batches ORDER BY id DESC LIMIT 1').fetchone()
+        rows = conn.execute(
+            'SELECT id, filename, imported_at, matched_pages, total_pages, row_count FROM pdf_catalog_batches ORDER BY id DESC'
+        ).fetchall()
+        batches = [
+            {
+                'id': int(row['id']),
+                'batchId': int(row['id']),
+                'filename': row['filename'],
+                'importedAt': row['imported_at'],
+                'matchedPages': json.loads(row['matched_pages']),
+                'totalPages': int(row['total_pages']),
+                'rowCount': int(row['row_count']),
+            }
+            for row in rows
+        ]
+        return {'batches': batches, 'total': len(batches)}
+
+
+def latest(page: int = 1, page_size: int = 50) -> dict:
+    batches = list_batches()['batches']
+    if not batches:
+        return {'headers': HEADERS, 'batch': None, 'rows': [], 'total': 0, 'page': page, 'pageSize': page_size}
+    return get_batch(batches[0]['id'], page=page, page_size=page_size)
+
+
+def get_batch(batch_id: int, page: int = 1, page_size: int = 50) -> dict:
+    empty = {'headers': HEADERS, 'batch': None, 'rows': [], 'total': 0, 'page': page, 'pageSize': page_size}
+    path = catalog_path()
+    if not path.exists():
+        return empty
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        batch = conn.execute('SELECT * FROM pdf_catalog_batches WHERE id=?', (int(batch_id),)).fetchone()
         if batch is None:
             return empty
         rows = conn.execute(
@@ -133,9 +208,149 @@ def latest(page: int = 1, page_size: int = 50) -> dict:
         ).fetchall()
         return {
             'headers': HEADERS,
-            'batch': {'id': batch['id'], 'filename': batch['filename'], 'importedAt': batch['imported_at'],
-                      'matchedPages': json.loads(batch['matched_pages']), 'totalPages': batch['total_pages']},
-            'rows': [{'index': r['row_index'], 'page': r['page_number'], 'tableRow': r['table_row'],
-                      'values': json.loads(r['values_json'])} for r in rows],
-            'total': batch['row_count'], 'page': page, 'pageSize': page_size,
+            'batch': {
+                'id': batch['id'],
+                'batchId': batch['id'],
+                'filename': batch['filename'],
+                'importedAt': batch['imported_at'],
+                'matchedPages': json.loads(batch['matched_pages']),
+                'totalPages': batch['total_pages'],
+                'rowCount': batch['row_count'],
+            },
+            'rows': [
+                {
+                    'index': r['row_index'],
+                    'rowIndex': r['row_index'],
+                    'rowId': f"{batch['id']}:{r['row_index']}",
+                    'page': r['page_number'],
+                    'tableRow': r['table_row'],
+                    'values': json.loads(r['values_json']),
+                }
+                for r in rows
+            ],
+            'total': batch['row_count'],
+            'page': page,
+            'pageSize': page_size,
         }
+
+
+def load_all_rows_for_batches(batch_ids: list[int]) -> tuple[list[dict], list[dict]]:
+    """Return (batch metas in request order, all mine rows). No silent row cap."""
+    if not batch_ids:
+        return [], []
+    path = catalog_path()
+    if not path.exists():
+        return [], []
+    unique_ids = []
+    seen = set()
+    for raw in batch_ids:
+        bid = int(raw)
+        if bid not in seen:
+            seen.add(bid)
+            unique_ids.append(bid)
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        placeholders = ','.join('?' for _ in unique_ids)
+        batch_rows = conn.execute(
+            f'SELECT * FROM pdf_catalog_batches WHERE id IN ({placeholders})',
+            unique_ids,
+        ).fetchall()
+        by_id = {int(row['id']): row for row in batch_rows}
+        batches = []
+        for bid in unique_ids:
+            row = by_id.get(bid)
+            if not row:
+                continue
+            batches.append({
+                'id': int(row['id']),
+                'batchId': int(row['id']),
+                'filename': row['filename'],
+                'importedAt': row['imported_at'],
+                'matchedPages': json.loads(row['matched_pages']),
+                'totalPages': int(row['total_pages']),
+                'rowCount': int(row['row_count']),
+            })
+        if not batches:
+            return [], []
+        found_ids = [b['id'] for b in batches]
+        ph = ','.join('?' for _ in found_ids)
+        data_rows = conn.execute(
+            f'''SELECT batch_id, row_index, page_number, table_row, values_json
+                FROM pdf_catalog_rows WHERE batch_id IN ({ph}) ORDER BY batch_id, row_index''',
+            found_ids,
+        ).fetchall()
+        filename_by_id = {b['id']: b['filename'] for b in batches}
+        mine = []
+        for r in data_rows:
+            values = json.loads(r['values_json'])
+            bid = int(r['batch_id'])
+            mine.append({
+                'batchId': bid,
+                'filename': filename_by_id.get(bid, ''),
+                'index': int(r['row_index']),
+                'rowIndex': int(r['row_index']),
+                'rowId': f"{bid}:{r['row_index']}",
+                'page': int(r['page_number']),
+                'tableRow': int(r['table_row']),
+                'values': values,
+            })
+        return batches, mine
+
+
+def update_row(batch_id: int, row_index: int, values: list) -> dict:
+    normalized_values = _normalize_row_values(values)
+    path = catalog_path()
+    if not path.exists():
+        raise ValueError('清单不存在')
+    with closing(sqlite3.connect(path)) as conn, conn:
+        ensure_schema(conn)
+        conn.row_factory = sqlite3.Row
+        batch = conn.execute('SELECT id, filename FROM pdf_catalog_batches WHERE id=?', (int(batch_id),)).fetchone()
+        if batch is None:
+            raise ValueError('清单不存在')
+        existing = conn.execute(
+            'SELECT 1 FROM pdf_catalog_rows WHERE batch_id=? AND row_index=?',
+            (int(batch_id), int(row_index)),
+        ).fetchone()
+        if existing is None:
+            raise ValueError('行不存在')
+        conn.execute(
+            'UPDATE pdf_catalog_rows SET values_json=? WHERE batch_id=? AND row_index=?',
+            (json.dumps(normalized_values, ensure_ascii=False), int(batch_id), int(row_index)),
+        )
+        filename = batch['filename']
+    return {
+        'ok': True,
+        'batchId': int(batch_id),
+        'rowIndex': int(row_index),
+        'rowId': f'{int(batch_id)}:{int(row_index)}',
+        'values': normalized_values,
+        'filename': filename,
+    }
+
+
+def delete_batch(batch_id: int) -> dict:
+    path = catalog_path()
+    if not path.exists():
+        raise ValueError('清单不存在')
+    with closing(sqlite3.connect(path)) as conn:
+        ensure_schema(conn)
+        conn.row_factory = sqlite3.Row
+        batch = conn.execute('SELECT * FROM pdf_catalog_batches WHERE id=?', (int(batch_id),)).fetchone()
+        if batch is None:
+            raise ValueError('清单不存在')
+        meta = {
+            'batchId': int(batch['id']),
+            'filename': batch['filename'],
+            'rowCount': int(batch['row_count']),
+            'importedAt': batch['imported_at'],
+        }
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM pdf_catalog_rows WHERE batch_id=?', (int(batch_id),))
+            conn.execute('DELETE FROM pdf_catalog_batches WHERE id=?', (int(batch_id),))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return {'ok': True, **meta}

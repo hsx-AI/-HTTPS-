@@ -446,10 +446,12 @@ class CrawlAndDiffTests(unittest.TestCase):
             )
             recent = store.list_recent_events(conn)
             conn.close()
-            self.assertEqual(2, len(recent))
+            # Overview shows only the latest rename per file_id (乙→丙), not the older 甲→乙.
+            self.assertEqual(1, len(recent))
             self.assertEqual('根文件-0-改名A.pdf', recent[0]['oldName'])
             self.assertEqual('根文件-0-改名B.pdf', recent[0]['newName'])
-            self.assertEqual('根文件-0.pdf', recent[1]['oldName'])
+            self.assertIn('fileId', recent[0])
+            self.assertIn('eventId', recent[0])
 
             # Repeat same snapshot → no new events
             events3 = detect_renames({f.file_id: f for f in renamed2}, renamed2, detected_at=later, batch_id='b4', emit_events=True)

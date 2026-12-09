@@ -7,20 +7,23 @@ async function decode(response) {
   }
   return response.json()
 }
-function queryString(params = {}) {
+function queryString(params = {}, keepEmpty = []) {
   const query = new URLSearchParams()
   Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
+    if (value === undefined || value === null) return
+    if (value === '' && !keepEmpty.includes(key)) return
+    query.set(key, String(value))
   })
   return query.toString()
 }
-async function request(path, params = {}) {
-  return decode(await fetch(`/api${path}?${queryString(params)}`))
+async function request(path, params = {}, keepEmpty = []) {
+  return decode(await fetch(`/api${path}?${queryString(params, keepEmpty)}`))
 }
 export const api = {
   health: () => request('/health'), syncStatus: (params) => request('/sync/status', params), filters: (params) => request('/filters', params),
   overview: (params) => request('/overview', params),
   intranetDocMonitor: () => request('/intranet-doc-monitor'),
+  intranetDocHealth: () => request('/intranet-doc-monitor/health'),
   activity: (params) => request('/activity', params), documents: (params) => request('/documents', params),
   trace: (params) => request('/trace', params), suppliers: (params) => request('/suppliers', params),
   governance: (params) => request('/governance', params), catalog: (params) => request('/catalog', params),
@@ -29,9 +32,14 @@ export const api = {
   importCatalog: async (data, token) => decode(await fetch(`/api/catalog/import?${queryString({source:data.source})}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(data) })),
   previewPdfCatalog: async (file, token) => decode(await fetch('/api/catalog/pdf/preview', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: file })),
   importPdfCatalog: async (file, token) => decode(await fetch(`/api/catalog/pdf/import?${queryString({filename:file.name})}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: file })),
+  commitPdfCatalog: async (payload, token) => decode(await fetch('/api/catalog/pdf/commit', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })),
+  listPdfBatches: () => request('/catalog/pdf/batches'),
+  getPdfBatch: (batchId, params = {}) => request(`/catalog/pdf/batches/${batchId}`, params),
+  updatePdfBatchRow: async (batchId, rowIndex, values, token) => decode(await fetch(`/api/catalog/pdf/batches/${batchId}/rows/${rowIndex}`, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ values }) })),
+  deletePdfBatch: async (batchId, token) => decode(await fetch(`/api/catalog/pdf/batches/${batchId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } })),
   latestPdfCatalog: (params) => request('/catalog/pdf/latest', params),
-  comparePdfCatalog: (params) => request('/catalog/pdf/comparison', params),
-  comparePdfSections: (params) => request('/catalog/pdf/comparison/sections', params),
+  comparePdfCatalog: (params) => request('/catalog/pdf/comparison', params, ['batchIds']),
+  comparePdfSections: (params) => request('/catalog/pdf/comparison/sections', params, ['batchIds']),
   detail: (params) => request('/documents/detail', params),
   exportUrl: (params) => `/api/export?${queryString(params)}`,
   catalogExportUrl: (params) => `/api/catalog/export?${queryString(params)}`,

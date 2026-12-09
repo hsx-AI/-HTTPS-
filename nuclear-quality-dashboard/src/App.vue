@@ -73,6 +73,14 @@ const intranetDocMonitor = ref({
   events: [],
   fileCount: 0,
   lastSuccessAt: null,
+  health: null,
+})
+const intranetDocHealth = ref({
+  ok: false,
+  state: 'unknown',
+  label: '内网文档采集',
+  reason: '尚未检查',
+  detail: '',
 })
 
 const ledger = ref({ total: 0, page: 1, pageSize: 15, items: [] })
@@ -132,10 +140,25 @@ async function loadFilters() {
   if (!availableGroups.value.includes(group.value)) group.value = '全部'
 }
 
+async function loadIntranetDocHealth() {
+  try {
+    intranetDocHealth.value = await api.intranetDocHealth()
+  } catch (err) {
+    intranetDocHealth.value = {
+      ok: false,
+      state: 'api_error',
+      label: '内网文档采集异常',
+      reason: '状态接口不可用',
+      detail: err?.message || '',
+    }
+  }
+}
+
 async function loadOverview() {
   overview.value = await api.overview(commonParams())
   try {
     intranetDocMonitor.value = await api.intranetDocMonitor()
+    if (intranetDocMonitor.value.health) intranetDocHealth.value = intranetDocMonitor.value.health
   } catch (err) {
     intranetDocMonitor.value = {
       ok: false,
@@ -147,6 +170,7 @@ async function loadOverview() {
       fileCount: 0,
       lastSuccessAt: null,
     }
+    await loadIntranetDocHealth()
   }
 }
 
@@ -269,14 +293,19 @@ watch(ledgerPage, () => {
 })
 
 let refreshTimer
+let intranetHealthTimer
 onMounted(() => {
   refreshActive()
+  loadIntranetDocHealth()
   refreshTimer = setInterval(() => { if (!loading.value) refreshActive() }, 60000)
+  // Sidebar status refreshes on every page, independent of overview navigation.
+  intranetHealthTimer = setInterval(() => { loadIntranetDocHealth() }, 30000)
   nextTick(measureActivity)
   window.addEventListener('resize', measureActivity)
 })
 onUnmounted(() => {
   clearInterval(refreshTimer)
+  clearInterval(intranetHealthTimer)
   window.removeEventListener('resize', measureActivity)
 })
 </script>
@@ -331,6 +360,13 @@ onUnmounted(() => {
             {{ serviceOk ? '数据服务正常' : '数据服务异常' }}
           </div>
           <div class="service-note">{{ serviceOk ? '已连接内网数据' : '请检查看板数据服务' }}</div>
+        </div>
+        <div class="service-card intranet-service-card" :title="intranetDocHealth.detail || intranetDocHealth.reason || ''">
+          <div class="service-title">
+            <span class="service-dot" :class="{ offline: !intranetDocHealth.ok }"></span>
+            <span class="intranet-status-label">{{ intranetDocHealth.ok ? (intranetDocHealth.reason === '正在采集' ? '内网文档正在采集' : '内网文档采集正常') : '内网文档采集异常' }}</span>
+          </div>
+          <div v-if="!intranetDocHealth.ok || intranetDocHealth.reason === '正在采集'" class="service-note intranet-status-reason">{{ intranetDocHealth.reason || '状态未知' }}</div>
         </div>
         <div class="sidebar-footer"><span>核电质量计划平台</span><span>v1.0</span></div>
       </div>
@@ -463,9 +499,9 @@ onUnmounted(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="(item, index) in (intranetDocMonitor.events || [])" :key="`${item.detectedAt}-${item.oldName}-${item.newName}-${index}`">
+                  <tr v-for="item in (intranetDocMonitor.events || [])" :key="item.eventId || item.id || `${item.fileId}-${item.detectedAt}`">
                     <td class="muted-cell date-cell">{{ formatDetectedAt(item.detectedAt) }}</td>
-                    <td class="wrap-cell">{{ item.folderPath || '—' }}</td>
+                    <td class="wrap-cell" :title="item.folderPath">{{ item.folderPath || '—' }}</td>
                     <td class="wrap-cell">{{ item.oldName || '—' }}</td>
                     <td class="wrap-cell">{{ item.newName || '—' }}</td>
                   </tr>

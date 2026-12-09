@@ -396,24 +396,40 @@ def commit_successful_collect(
 
 
 def list_recent_events(conn: sqlite3.Connection, *, since: str | None = None) -> list[dict]:
+    """Latest rename per file_id, then keep those whose latest event is within the 7-day window.
+
+    History rows stay in the DB; only the overview payload is deduped. Display window
+    restarts from the latest event's detected_at for that file — not from older ones.
+    """
     cutoff = since or window_start_iso()
+    # Latest event per file_id by (detected_at DESC, id DESC), then keep those still inside the window.
     rows = conn.execute(
         """
-        SELECT detected_at, folder_path, old_name, new_name, file_id, file_guid
-        FROM name_change_events
-        WHERE detected_at >= ?
-        ORDER BY detected_at DESC, id DESC
+        SELECT e.id, e.detected_at, e.folder_path, e.old_name, e.new_name, e.file_id, e.file_guid
+        FROM name_change_events e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM name_change_events newer
+            WHERE newer.file_id = e.file_id
+              AND (
+                newer.detected_at > e.detected_at
+                OR (newer.detected_at = e.detected_at AND newer.id > e.id)
+              )
+        )
+        AND e.detected_at >= ?
+        ORDER BY e.detected_at DESC, e.id DESC
         """,
         (cutoff,),
     ).fetchall()
     return [
         {
+            'id': int(row['id']),
+            'eventId': int(row['id']),
             'detectedAt': row['detected_at'],
             'folderPath': row['folder_path'],
             'oldName': row['old_name'],
             'newName': row['new_name'],
-            'fileId': row['file_id'],
-            'fileGuid': row['file_guid'],
+            'fileId': str(row['file_id']),
+            'fileGuid': row['file_guid'] or '',
         }
         for row in rows
     ]

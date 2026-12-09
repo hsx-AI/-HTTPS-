@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 
 from . import activity, queries, catalog, pdf_catalog, pdf_comparison
 from .db import resolve_db_path, SOURCES, active_source, available_sources
+from .intranet_doc_monitor import get_health_only as intranet_doc_health
 from .intranet_doc_monitor import get_overview_section as intranet_doc_overview
 
 
@@ -171,6 +172,14 @@ def overview(
     return queries.get_overview(project, group, period)
 
 
+def _public_intranet_payload(payload: dict) -> dict:
+    banned = {
+        'account', 'password', 'token', 'cookie', 'authorization',
+        'NQD_INTRANET_DOC_ACCOUNT', 'NQD_INTRANET_DOC_PASSWORD',
+    }
+    return {key: value for key, value in payload.items() if key not in banned}
+
+
 @app.get("/api/intranet-doc-monitor")
 def intranet_doc_monitor_section() -> dict:
     """Name-change monitor panel. Isolated: failures must not break overview/AE/CGN.
@@ -189,10 +198,29 @@ def intranet_doc_monitor_section() -> dict:
             'events': [],
             'fileCount': 0,
             'lastSuccessAt': None,
+            'health': {
+                'ok': False,
+                'state': 'api_error',
+                'label': '内网文档采集异常',
+                'reason': '状态接口不可用',
+            },
         }
-    banned = {'account', 'password', 'token', 'cookie', 'authorization',
-              'NQD_INTRANET_DOC_ACCOUNT', 'NQD_INTRANET_DOC_PASSWORD'}
-    return {key: value for key, value in payload.items() if key not in banned}
+    return _public_intranet_payload(payload)
+
+
+@app.get("/api/intranet-doc-monitor/health")
+def intranet_doc_monitor_health() -> dict:
+    """Lightweight sidebar status. Never starts collection/login."""
+    try:
+        return _public_intranet_payload(intranet_doc_health())
+    except Exception as exc:
+        return {
+            'ok': False,
+            'state': 'api_error',
+            'label': '内网文档采集异常',
+            'reason': '状态接口不可用',
+            'detail': str(exc),
+        }
 
 
 @app.get("/api/activity")
@@ -332,6 +360,7 @@ async def preview_pdf_catalog(request: Request, authorization: str = Header(defa
 
 @app.post('/api/catalog/pdf/import')
 async def import_pdf_catalog(request: Request, filename: str = Query(...), authorization: str = Header(default='')):
+    """Legacy path: re-extract PDF bytes. Prefer /api/catalog/pdf/commit for edited previews."""
     authorize_catalog(authorization)
     payload = await limited_body(request)
     try:
@@ -340,25 +369,94 @@ async def import_pdf_catalog(request: Request, filename: str = Query(...), autho
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post('/api/catalog/pdf/commit')
+async def commit_pdf_catalog(request: Request, authorization: str = Header(default='')):
+    """Save user-confirmed preview rows (including edits) as a new batch. Does not re-parse PDF."""
+    authorize_catalog(authorization)
+    try:
+        data = json.loads(await limited_body(request, 32 * 1024 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError('导入请求格式无效')
+        return pdf_catalog.save_from_preview(data)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get('/api/catalog/pdf/batches')
+def list_pdf_batches() -> dict:
+    return pdf_catalog.list_batches()
+
+
+@app.get('/api/catalog/pdf/batches/{batch_id}')
+def get_pdf_batch(batch_id: int, page: int = Query(1, ge=1), pageSize: int = Query(50, ge=1, le=500)):
+    result = pdf_catalog.get_batch(batch_id, page, pageSize)
+    if result['batch'] is None:
+        raise HTTPException(404, '清单不存在')
+    return result
+
+
+@app.put('/api/catalog/pdf/batches/{batch_id}/rows/{row_index}')
+async def update_pdf_batch_row(batch_id: int, row_index: int, request: Request, authorization: str = Header(default='')):
+    authorize_catalog(authorization)
+    try:
+        data = json.loads(await limited_body(request, 1024 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError('行数据格式无效')
+        values = data.get('values')
+        # Reject client attempts to rewrite identity metadata.
+        for banned in ('batchId', 'rowIndex', 'rowId', 'id'):
+            if banned in data and banned != 'values':
+                pass
+        return pdf_catalog.update_row(batch_id, row_index, values)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete('/api/catalog/pdf/batches/{batch_id}')
+def delete_pdf_batch(batch_id: int, authorization: str = Header(default='')):
+    authorize_catalog(authorization)
+    try:
+        return pdf_catalog.delete_batch(batch_id)
+    except ValueError as exc:
+        raise HTTPException(404 if '不存在' in str(exc) else 400, str(exc)) from exc
+
+
 @app.get('/api/catalog/pdf/latest')
 def latest_pdf_catalog(page: int = Query(1, ge=1), pageSize: int = Query(50, ge=1, le=200)):
     return pdf_catalog.latest(page, pageSize)
 
 
 @app.get('/api/catalog/pdf/comparison')
-def compare_pdf_catalog(q: str = Query(''), view: str = Query('全部'), page: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100)):
+def compare_pdf_catalog(
+    q: str = Query(''),
+    view: str = Query('全部'),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(20, ge=1, le=100),
+    batchIds: str | None = Query(default=None),
+):
     if view not in ('全部', '双方都有', '仅我方有', '仅业主有', '待核对'):
         raise HTTPException(400, '对比筛选无效')
-    return pdf_comparison.compare(q, view, page, pageSize)
+    return pdf_comparison.compare(q, view, page, pageSize, batch_ids_raw=batchIds)
 
 
 @app.get('/api/catalog/pdf/comparison/sections')
-def compare_pdf_sections(q: str = Query(''), oneToManyPage: int = Query(1, ge=1), otherMatchedPage: int = Query(1, ge=1),
-                         mineOnlyPage: int = Query(1, ge=1), ownerOnlyPage: int = Query(1, ge=1), reviewPage: int = Query(1, ge=1)):
-    return pdf_comparison.compare_sections(q, {
-        'oneToMany': oneToManyPage, 'otherMatched': otherMatchedPage,
-        'mineOnly': mineOnlyPage, 'ownerOnly': ownerOnlyPage, 'review': reviewPage,
-    })
+def compare_pdf_sections(
+    q: str = Query(''),
+    oneToManyPage: int = Query(1, ge=1),
+    otherMatchedPage: int = Query(1, ge=1),
+    mineOnlyPage: int = Query(1, ge=1),
+    ownerOnlyPage: int = Query(1, ge=1),
+    reviewPage: int = Query(1, ge=1),
+    batchIds: str | None = Query(default=None),
+):
+    return pdf_comparison.compare_sections(
+        q,
+        {
+            'oneToMany': oneToManyPage, 'otherMatched': otherMatchedPage,
+            'mineOnly': mineOnlyPage, 'ownerOnly': ownerOnlyPage, 'review': reviewPage,
+        },
+        batch_ids_raw=batchIds,
+    )
 
 
 @app.put('/api/documents/note')

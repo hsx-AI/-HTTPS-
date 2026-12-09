@@ -1,4 +1,4 @@
-"""Read-only grouping of the latest PDF list and both source snapshots by business code."""
+"""Read-only grouping of selected PDF list batches and both source snapshots by business code."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from collections import OrderedDict
 from contextlib import closing
 
 from .db import SOURCES, resolve_db_path
-from .pdf_catalog import latest
+from .pdf_catalog import latest, load_all_rows_for_batches
 
 
 def clean(value) -> str:
@@ -33,7 +33,7 @@ def owner_rows() -> list[dict]:
                 record_key = clean(item['文件编号'])
                 version = clean(item['文件版本'])
                 if source == 'ae':
-                    code = record_key  # AE export supplies the business number and version separately.
+                    code = record_key
                 else:
                     code = clean(item['display_code'])
                     if not code:
@@ -51,10 +51,90 @@ def owner_rows() -> list[dict]:
     return result
 
 
-def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 20) -> dict:
-    pdf = latest(1, 10000)
-    if not pdf['batch']:
-        return {'hasPdf': False, 'batch': None, 'groups': [], 'total': 0, 'page': page, 'pageSize': page_size}
+def parse_batch_ids(raw: str | None) -> tuple[list[int] | None, bool]:
+    """Return (ids, selection_explicit).
+
+    - raw is None → legacy client: fall back to latest batch
+    - raw is '' or whitespace → explicit empty selection
+    - raw is '1,2,3' → those batches
+    """
+    if raw is None:
+        return None, False
+    text = str(raw).strip()
+    if not text:
+        return [], True
+    ids: list[int] = []
+    seen: set[int] = set()
+    for part in text.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ValueError(f'无效的清单编号：{part}') from exc
+        if value not in seen:
+            seen.add(value)
+            ids.append(value)
+    return ids, True
+
+
+def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 20, batch_ids_raw: str | None = None) -> dict:
+    try:
+        batch_ids, explicit = parse_batch_ids(batch_ids_raw)
+    except ValueError as exc:
+        return {
+            'hasPdf': False, 'selectionRequired': True, 'selectedBatches': [], 'batches': [],
+            'message': str(exc), 'groups': [], 'total': 0, 'page': page, 'pageSize': page_size,
+        }
+
+    if explicit and not batch_ids:
+        return {
+            'hasPdf': False,
+            'selectionRequired': True,
+            'selectedBatches': [],
+            'batches': [],
+            'message': '请选择至少一份清单参与对比',
+            'groups': [],
+            'total': 0,
+            'page': page,
+            'pageSize': page_size,
+        }
+
+    if batch_ids is None:
+        # Legacy: latest single batch, full rows (no 10000 hard cut for compare input).
+        pdf = latest(1, 10_000_000)
+        if not pdf['batch']:
+            return {
+                'hasPdf': False, 'selectionRequired': False, 'selectedBatches': [], 'batches': [],
+                'batch': None, 'groups': [], 'total': 0, 'page': page, 'pageSize': page_size,
+                'message': '请先导入 PDF 清单',
+            }
+        mine_rows = [
+            {
+                **row,
+                'batchId': pdf['batch']['id'],
+                'filename': pdf['batch']['filename'],
+                'rowId': f"{pdf['batch']['id']}:{row['index']}",
+            }
+            for row in pdf['rows']
+        ]
+        selected = [pdf['batch']]
+    else:
+        selected, mine_rows = load_all_rows_for_batches(batch_ids)
+        if not selected:
+            return {
+                'hasPdf': False,
+                'selectionRequired': True,
+                'selectedBatches': [],
+                'batches': [],
+                'message': '所选清单不存在或已被删除',
+                'groups': [],
+                'total': 0,
+                'page': page,
+                'pageSize': page_size,
+            }
+
     groups: OrderedDict[str, dict] = OrderedDict()
 
     def add(code: str, side: str, row: dict, identity: str) -> None:
@@ -64,17 +144,25 @@ def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 2
         groups[key][side].append(row)
         groups[key]['needsReview'] |= row['needsReview']
 
-    for row in pdf['rows']:
+    for row in mine_rows:
         values = row['values']
         code, version = clean(values[2]), clean(values[5])
         item = {
-            'name': clean(values[1]), 'originalCode': code, 'internalCode': clean(values[3]),
-            'version': version, 'status': clean(values[8]), 'page': row['page'],
-            'rowIndex': row['index'], 'needsReview': not code or uncertain_suffix(code, version),
+            'name': clean(values[1]),
+            'originalCode': code,
+            'internalCode': clean(values[3]),
+            'version': version,
+            'status': clean(values[8]),
+            'page': row['page'],
+            'rowIndex': row['rowIndex'],
+            'rowId': row.get('rowId') or f"{row['batchId']}:{row['rowIndex']}",
+            'batchId': row['batchId'],
+            'filename': row.get('filename') or '',
+            'needsReview': not code or uncertain_suffix(code, version),
         }
-        add(code, 'mine', item, f'missing:mine:{row["index"]}')
+        add(code, 'mine', item, f"missing:mine:{row['batchId']}:{row['rowIndex']}")
     for row in owner_rows():
-        add(row['matchCode'], 'owners', row, f'missing:owner:{row["source"]}:{row["recordKey"]}')
+        add(row['matchCode'], 'owners', row, f"missing:owner:{row['source']}:{row['recordKey']}")
 
     output = []
     for group in groups.values():
@@ -97,17 +185,40 @@ def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 2
         if view != '全部' and category != view:
             continue
         output.append(group)
-    return {'hasPdf': True, 'batch': pdf['batch'], 'groups': output[(page - 1) * page_size:page * page_size],
-            'total': len(output), 'page': page, 'pageSize': page_size}
+
+    primary = selected[0] if len(selected) == 1 else None
+    return {
+        'hasPdf': True,
+        'selectionRequired': False,
+        'selectedBatches': selected,
+        'batches': selected,
+        'batch': primary,
+        'selectedCount': len(selected),
+        'message': '',
+        'groups': output[(page - 1) * page_size:page * page_size],
+        'total': len(output),
+        'page': page,
+        'pageSize': page_size,
+    }
 
 
 SECTION_KEYS = ('oneToMany', 'otherMatched', 'mineOnly', 'ownerOnly', 'review')
 
 
-def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20) -> dict:
+def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20, batch_ids_raw: str | None = None) -> dict:
     """Three visible buckets plus two expandable lists, with independent pagination."""
     pages = pages or {}
-    result = compare(q=q, page=1, page_size=1000000)
+    result = compare(q=q, page=1, page_size=10_000_000, batch_ids_raw=batch_ids_raw)
+    if not result.get('hasPdf'):
+        return {
+            'hasPdf': False,
+            'selectionRequired': result.get('selectionRequired', False),
+            'selectedBatches': result.get('selectedBatches') or [],
+            'batches': result.get('batches') or [],
+            'batch': result.get('batch'),
+            'message': result.get('message') or '',
+            'sections': {key: {'total': 0, 'page': 1, 'pageSize': page_size, 'groups': []} for key in SECTION_KEYS},
+        }
     buckets = {key: [] for key in SECTION_KEYS}
     for group in result['groups']:
         if group['category'] == '待核对':
@@ -122,6 +233,19 @@ def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20
     sections = {}
     for key, groups in buckets.items():
         page = max(1, int(pages.get(key, 1)))
-        sections[key] = {'total': len(groups), 'page': page, 'pageSize': page_size,
-                         'groups': groups[(page - 1) * page_size:page * page_size]}
-    return {'hasPdf': result['hasPdf'], 'batch': result['batch'], 'sections': sections}
+        sections[key] = {
+            'total': len(groups),
+            'page': page,
+            'pageSize': page_size,
+            'groups': groups[(page - 1) * page_size:page * page_size],
+        }
+    return {
+        'hasPdf': True,
+        'selectionRequired': False,
+        'selectedBatches': result.get('selectedBatches') or [],
+        'batches': result.get('batches') or [],
+        'batch': result.get('batch'),
+        'selectedCount': result.get('selectedCount') or 0,
+        'message': '',
+        'sections': sections,
+    }

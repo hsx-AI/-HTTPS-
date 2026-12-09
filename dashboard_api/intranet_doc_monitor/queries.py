@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .config import credentials_configured, env_file_path
+from .status import build_sidebar_status
 from .store import WINDOW_DAYS, connect, db_path, get_status, list_recent_events, plan
 
 _SECRET_KEYS = frozenset({
@@ -11,21 +12,16 @@ _SECRET_KEYS = frozenset({
 
 
 def _public_payload(payload: dict) -> dict:
-    """Drop any accidental secret-looking keys from the API response."""
     return {key: value for key, value in payload.items() if key not in _SECRET_KEYS}
 
 
 def get_overview_section() -> dict:
-    """Isolated section for 质量计划总览. Failures must not break the rest of overview.
-
-    Display prefers the monitor SQLite status. The API process does not need collector
-    credentials in its systemd EnvironmentFile; it only checks whether the protected
-    env file (or process env) contains account+password to report configured=true/false.
-    """
+    """Overview rename table + nested sidebar health. Failures must not break AE/CGN."""
     try:
         path = db_path()
         creds_ok = credentials_configured()
         env_path = str(env_file_path())
+        health = build_sidebar_status()
 
         if path.exists():
             conn = connect(path, readonly=True)
@@ -39,9 +35,9 @@ def get_overview_section() -> dict:
                 elif state == 'error':
                     message = status.get('message') or '最近一次采集失败，已保留上次有效基线'
                 elif baseline and not events:
-                    message = '基线已建立，近 7 天暂无名称变更'
+                    message = '基线已建立，近 7 天暂无名称变更（每文件仅展示最新一次）'
                 elif baseline:
-                    message = f'近 {WINDOW_DAYS} 天检测到 {len(events)} 条名称变更'
+                    message = f'近 {WINDOW_DAYS} 天检测到 {len(events)} 个文件有名称变更（每文件仅最新一次）'
                 else:
                     message = status.get('message') or '采集状态未知'
                 if not creds_ok and baseline:
@@ -52,21 +48,14 @@ def get_overview_section() -> dict:
                     'status': state,
                     'message': message,
                     'windowDays': WINDOW_DAYS,
-                    'events': [
-                        {
-                            'detectedAt': item['detectedAt'],
-                            'folderPath': item['folderPath'],
-                            'oldName': item['oldName'],
-                            'newName': item['newName'],
-                        }
-                        for item in events
-                    ],
+                    'events': events,
                     'fileCount': status.get('fileCount') or 0,
                     'folderCount': status.get('folderCount') or 0,
                     'lastSuccessAt': status.get('lastSuccessAt'),
                     'lastAttemptAt': status.get('lastAttemptAt'),
                     'baselineReady': bool(baseline),
                     'credentialsFile': env_path,
+                    'health': health,
                 })
             finally:
                 conn.close()
@@ -82,6 +71,7 @@ def get_overview_section() -> dict:
                 'fileCount': 0,
                 'lastSuccessAt': None,
                 'credentialsFile': env_path,
+                'health': health,
             })
 
         return _public_payload({
@@ -94,6 +84,7 @@ def get_overview_section() -> dict:
             'fileCount': 0,
             'lastSuccessAt': None,
             'credentialsFile': env_path,
+            'health': health,
         })
     except Exception as exc:
         return _public_payload({
@@ -105,7 +96,19 @@ def get_overview_section() -> dict:
             'events': [],
             'fileCount': 0,
             'lastSuccessAt': None,
+            'health': {
+                'ok': False,
+                'state': 'api_error',
+                'label': '内网文档采集异常',
+                'reason': '状态接口不可用',
+                'detail': str(exc),
+            },
         })
+
+
+def get_health_only() -> dict:
+    """Lightweight sidebar poll endpoint body."""
+    return _public_payload(build_sidebar_status())
 
 
 def migration_plan() -> dict:

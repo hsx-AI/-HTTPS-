@@ -53,6 +53,15 @@ button { cursor: pointer; }
 .sidebar-bottom { margin-top: auto; }
 .service-card { padding: 15px 14px; border: 1px solid rgba(154, 198, 222, .18); border-radius: 12px; background: rgba(255,255,255,.055); }
 .relay-service-card { margin-bottom: 10px; }
+.intranet-service-card { margin-top: 10px; padding: 10px 14px; }
+.intranet-status-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.intranet-status-reason {
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
 .service-title { display: flex; align-items: center; gap: 8px; color: #e5f2f8; font-size: 12px; font-weight: 700; }
 .service-dot, .live-dot { width: 9px; height: 9px; flex: none; border-radius: 50%; background: #38c9aa; box-shadow: 0 0 0 4px rgba(56,201,170,.12); }
 .service-note { margin: 12px 0 0 17px; color: #8daabd; font-size: 10px; }
@@ -137,6 +146,20 @@ h1 { margin: 0; color: #20334a; font-size: clamp(22px, 1.8vw, 29px); line-height
   word-break: break-word;
   line-height: 1.45;
   vertical-align: top;
+}
+.pdf-job-card {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid #e8eef3;
+}
+.cell-edit {
+  width: 100%;
+  min-width: 72px;
+  box-sizing: border-box;
+  border: 1px solid #d5dee7;
+  border-radius: 4px;
+  padding: 4px 6px;
+  font: inherit;
 }
 .activity-grid { margin-top: 16px; }
 .activity-panel { min-height: 363px; display: flex; flex-direction: column; }
