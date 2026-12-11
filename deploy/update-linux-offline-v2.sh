@@ -442,10 +442,11 @@ db_json=$("$DEPLOY_PYTHON" "$LIB" resolve-dbs "$DEPLOY_ENV_FILE" "$DEPLOY_ROOT")
 ECS_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["ECS_DB_PATH"])' <<<"$db_json")
 CGN_DB_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["CGN_DB_PATH"])' <<<"$db_json")
 PLAN_CATALOG_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH"])' <<<"$db_json")
+PLAN_ACTIVITY_PATH=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_ACTIVITY_PATH"])' <<<"$db_json")
 INTRANET_DOC_MONITOR_DB=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["NQD_INTRANET_DOC_MONITOR_DB"])' <<<"$db_json")
 PLAN_FROM_ENV=$("$DEPLOY_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["PLAN_CATALOG_PATH_FROM_ENV"])' <<<"$db_json")
 # Protect all business DB basenames under data/.
-for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$INTRANET_DOC_MONITOR_DB"; do
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$PLAN_ACTIVITY_PATH" "$INTRANET_DOC_MONITOR_DB"; do
   case $db in
     "$DEPLOY_ROOT"/data/*) ;;
     *) printf '警告：业务库不在 %s/data 下：%s\n' "$DEPLOY_ROOT" "$db" >&2 ;;
@@ -513,7 +514,9 @@ step='迁移条件预检（只读，不执行迁移）'
 # Refresh temp-tree access for root-written artifacts; do not chmod live app/dist/venv.
 grant_service_user_temp_access extract-temp "$extract_root"
 runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
-  PYTHONPATH="$payload" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" ECS_DB_PATH="$ECS_DB_PATH" CGN_DB_PATH="$CGN_DB_PATH" \
+  PYTHONPATH="$payload" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" PLAN_ACTIVITY_PATH="$PLAN_ACTIVITY_PATH" \
+  ECS_DB_PATH="$ECS_DB_PATH" CGN_DB_PATH="$CGN_DB_PATH" \
+  NQD_INTRANET_DOC_MONITOR_DB="$INTRANET_DOC_MONITOR_DB" \
   "$DEPLOY_PYTHON" -m dashboard_api.migrations --plan "$PLAN_CATALOG_PATH" >"$payload/.migration-plan.json"
 
 check_report="$DEPLOY_ROOT/deploy-inbox/last-check-report.json"
@@ -590,10 +593,12 @@ protect_data() {
   [[ -d $data_dir ]] || return 0
   local f
   for f in ecs_documents.db cgn_documents.db quality_plan_catalog.db \
+           quality_plan_activity.db \
            intranet_document_monitor.db \
            ecs_documents.db-wal ecs_documents.db-shm \
            cgn_documents.db-wal cgn_documents.db-shm \
            quality_plan_catalog.db-wal quality_plan_catalog.db-shm \
+           quality_plan_activity.db-wal quality_plan_activity.db-shm \
            intranet_document_monitor.db-wal intranet_document_monitor.db-shm \
            sync_status.json; do
     [[ -e $data_dir/$f ]] || continue
@@ -630,7 +635,7 @@ step='备份业务数据库（SQLite backup API，处理 WAL）'
 stamp=$(date +%Y%m%d-%H%M%S)
 backup_dir="$DEPLOY_ROOT/backups/pre-apply-$stamp-$REVISION"
 mkdir -m 700 "$backup_dir"
-for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$INTRANET_DOC_MONITOR_DB"; do
+for db in "$ECS_DB_PATH" "$CGN_DB_PATH" "$PLAN_CATALOG_PATH" "$PLAN_ACTIVITY_PATH" "$INTRANET_DOC_MONITOR_DB"; do
   if [[ -f $db ]]; then
     base=$(basename "$db")
     "$DEPLOY_PYTHON" "$stage/deploy/nqd_offline_v2_lib.py" backup-sqlite "$db" "$backup_dir/$base"
@@ -681,10 +686,11 @@ fi
 chown -R "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" \
   "$DEPLOY_ROOT/app/dashboard_api" "$DEPLOY_ROOT/venv"
 
-step='执行版本化迁移（清单库 + 内网文档监控库；不改 AE/CGN 快照结构）'
+step='执行版本化迁移（清单库 + 动态库 + 内网文档监控库；不改 AE/CGN 快照结构）'
 runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin \
   PYTHONPATH="$DEPLOY_ROOT/app" \
   PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" \
+  PLAN_ACTIVITY_PATH="$PLAN_ACTIVITY_PATH" \
   ECS_DB_PATH="$ECS_DB_PATH" \
   CGN_DB_PATH="$CGN_DB_PATH" \
   NQD_INTRANET_DOC_MONITOR_DB="$INTRANET_DOC_MONITOR_DB" \

@@ -1,6 +1,7 @@
 __pycache__/
 .venv/
 *.py[cod]
+.DS_Store
 nuclear-quality-dashboard/node_modules/
 nuclear-quality-dashboard/dist/
 ecs_login_config.json
@@ -17,6 +18,7 @@ data/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
 *.pdf
@@ -28,3 +30,11 @@ _xls_preview.json
 collectors/cgn/config.json
 collectors/cgn/.local/
 collectors/cgn/downloads/
+
+run/
+logs/
+*.log
+.env
+.env.*
+local.env
+.~*

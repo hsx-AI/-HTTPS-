@@ -140,6 +140,8 @@ class DependencyAndDbPathTests(unittest.TestCase):
             self.assertEqual(resolved['ECS_DB_PATH'], '/srv/nuclear-quality-dashboard/data/ecs_documents.db')
             self.assertEqual(resolved['PLAN_CATALOG_PATH'], '/srv/nuclear-quality-dashboard/data/quality_plan_catalog.db')
             self.assertFalse(resolved['PLAN_CATALOG_PATH_FROM_ENV'])
+            self.assertEqual(resolved['PLAN_ACTIVITY_PATH'], '/srv/nuclear-quality-dashboard/data/quality_plan_activity.db')
+            self.assertFalse(resolved['PLAN_ACTIVITY_PATH_FROM_ENV'])
             self.assertEqual(resolved['CGN_DB_PATH'], '/srv/nuclear-quality-dashboard/data/cgn_documents.db')
             self.assertEqual(resolved['NQD_INTRANET_DOC_MONITOR_DB'], '/srv/nuclear-quality-dashboard/data/intranet_document_monitor.db')
 

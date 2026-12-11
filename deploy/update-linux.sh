@@ -124,7 +124,8 @@ PLAN_CATALOG_PATH=${db_paths[0]:-}
 ECS_DB_PATH=${db_paths[1]:-}
 [[ ${PLAN_CATALOG_PATH:-} == /* && ${ECS_DB_PATH:-} == /* ]] || fail '服务环境必须设置绝对路径 PLAN_CATALOG_PATH 和 ECS_DB_PATH'
 chown "$DEPLOY_SERVICE_USER:$(id -gn "$DEPLOY_SERVICE_USER")" "$DEPLOY_ROOT/backups"
-runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin PYTHONPATH="$stage" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" ECS_DB_PATH="$ECS_DB_PATH" NQD_BACKUP_DIR="$DEPLOY_ROOT/backups" "$stage/venv/bin/python" -m dashboard_api.migrations
+runuser -u "$DEPLOY_SERVICE_USER" -- env -i PATH=/usr/bin:/bin PYTHONPATH="$stage" PLAN_CATALOG_PATH="$PLAN_CATALOG_PATH" ECS_DB_PATH="$ECS_DB_PATH" NQD_BACKUP_DIR="$DEPLOY_ROOT/backups" \
+  "$stage/venv/bin/python" -m dashboard_api.migrations
 
 step='切换发布版本'
 release="$stage"

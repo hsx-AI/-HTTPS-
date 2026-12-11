@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -15,12 +16,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from . import activity, queries, catalog, pdf_catalog, pdf_comparison
+from .bootstrap import initialize_service_databases
 from .db import resolve_db_path, SOURCES, active_source, available_sources
 from .intranet_doc_monitor import get_health_only as intranet_doc_health
 from .intranet_doc_monitor import get_overview_section as intranet_doc_overview
 
 
-app = FastAPI(title="核电质量计划看板 API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Shared by `python -m dashboard_api.main` and systemd `uvicorn ...:app`.
+    initialize_service_databases()
+    yield
+
+
+app = FastAPI(title="核电质量计划看板 API", version="1.0.0", lifespan=lifespan)
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
 REQUIRED_DOCUMENT_COLUMNS = {
     "文件名称", "文件编号", "文件版本", "所属项目", "制造单位", "流程状态", "版本状态",

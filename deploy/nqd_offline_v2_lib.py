@@ -314,17 +314,26 @@ def resolve_db_paths(env_file: Path, deploy_root: Path) -> dict[str, str]:
     ecs = env.get('ECS_DB_PATH') or str(Path(deploy_root) / 'data' / 'ecs_documents.db')
     cgn = env.get('CGN_DB_PATH') or str(Path(ecs).parent / 'cgn_documents.db')
     catalog = env.get('PLAN_CATALOG_PATH') or str(Path(ecs).parent / 'quality_plan_catalog.db')
+    activity = env.get('PLAN_ACTIVITY_PATH') or str(Path(ecs).parent / 'quality_plan_activity.db')
     intranet = env.get('NQD_INTRANET_DOC_MONITOR_DB') or str(Path(ecs).parent / 'intranet_document_monitor.db')
     out = {
         'ECS_DB_PATH': ecs,
         'CGN_DB_PATH': cgn,
         'PLAN_CATALOG_PATH': catalog,
+        'PLAN_ACTIVITY_PATH': activity,
         'NQD_INTRANET_DOC_MONITOR_DB': intranet,
         'PLAN_CATALOG_PATH_FROM_ENV': 'PLAN_CATALOG_PATH' in env,
+        'PLAN_ACTIVITY_PATH_FROM_ENV': 'PLAN_ACTIVITY_PATH' in env,
         'CGN_DB_PATH_FROM_ENV': 'CGN_DB_PATH' in env,
         'NQD_INTRANET_DOC_MONITOR_DB_FROM_ENV': 'NQD_INTRANET_DOC_MONITOR_DB' in env,
     }
-    for key in ('ECS_DB_PATH', 'CGN_DB_PATH', 'PLAN_CATALOG_PATH', 'NQD_INTRANET_DOC_MONITOR_DB'):
+    for key in (
+        'ECS_DB_PATH',
+        'CGN_DB_PATH',
+        'PLAN_CATALOG_PATH',
+        'PLAN_ACTIVITY_PATH',
+        'NQD_INTRANET_DOC_MONITOR_DB',
+    ):
         if not Path(out[key]).is_absolute():
             raise SystemExit(f'{key} must resolve to an absolute path, got {out[key]!r}')
     return out
