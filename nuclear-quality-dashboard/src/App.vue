@@ -92,9 +92,23 @@ const pageTitle = computed(() => navItems.find((item) => item.id === activeNav.v
 const visiblePlans = computed(() => overview.value.plans.slice(0, 5))
 const recentActivity = computed(() => overview.value.recentActivity || [])
 const activityOverflow = ref(false)
+const activityPaused = ref(false)
 const activityViewport = ref(null)
 const activityList = ref(null)
-const activityLoop = computed(() => activityOverflow.value && recentActivity.value.length ? [...recentActivity.value, ...recentActivity.value] : recentActivity.value)
+let activityAutoTimer = null
+let activityResumeTimer = null
+let activityIgnoreScroll = false
+
+const activityDialog = ref(null)
+const activityDialogEl = ref(null)
+const activityDialogBusy = ref(false)
+const activityDialogError = ref('')
+const activityDialogItems = ref([])
+const activityDialogTotal = ref(0)
+const activityDialogPage = ref(1)
+const ACTIVITY_DIALOG_PAGE_SIZE = 10
+const activityDialogPages = computed(() => Math.max(1, Math.ceil((activityDialogTotal.value || 0) / ACTIVITY_DIALOG_PAGE_SIZE)))
+const activityDialogPageItems = computed(() => buildCompactPages(activityDialogPages.value, activityDialogPage.value))
 
 function formatDetectedAt(value) {
   return String(value || '').replace('T', ' ').slice(0, 19) || '未知时间'
@@ -106,12 +120,125 @@ function activityDisplay(value) {
 function activityAfterText(item) {
   return item.kind === 'added' ? '—' : activityDisplay(item.newValue)
 }
+function buildCompactPages(total, current) {
+  const pages = Math.max(1, Number(total) || 1)
+  const cur = Math.min(pages, Math.max(1, Number(current) || 1))
+  if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1)
+  const picked = new Set([1, pages, cur])
+  for (let d = 1; d <= 2; d += 1) {
+    picked.add(cur - d)
+    picked.add(cur + d)
+  }
+  if (cur <= 4) for (let p = 1; p <= 5; p += 1) picked.add(p)
+  if (cur >= pages - 3) for (let p = pages - 4; p <= pages; p += 1) picked.add(p)
+  const sorted = [...picked].filter(p => p >= 1 && p <= pages).sort((a, b) => a - b)
+  const items = []
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) items.push('…')
+    items.push(sorted[i])
+  }
+  return items
+}
 function measureActivity() {
   const viewport = activityViewport.value
   const list = activityList.value
-  activityOverflow.value = Boolean(viewport && list && list.scrollHeight > viewport.clientHeight + 4)
+  const overflow = Boolean(viewport && list && list.scrollHeight > viewport.clientHeight + 4)
+  activityOverflow.value = overflow
+  if (!overflow) stopActivityAutoScroll()
+  else if (!activityPaused.value) startActivityAutoScroll()
+}
+function stopActivityAutoScroll() {
+  if (activityAutoTimer) {
+    clearInterval(activityAutoTimer)
+    activityAutoTimer = null
+  }
+}
+function startActivityAutoScroll() {
+  stopActivityAutoScroll()
+  if (!activityOverflow.value || activityPaused.value) return
+  activityAutoTimer = setInterval(() => {
+    if (activityPaused.value) return
+    const el = activityViewport.value
+    if (!el || !activityOverflow.value) return
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+    activityIgnoreScroll = true
+    el.scrollTop = atBottom ? 0 : el.scrollTop + 1
+    requestAnimationFrame(() => { activityIgnoreScroll = false })
+  }, 40)
+}
+function pauseActivityAutoScroll() {
+  activityPaused.value = true
+  stopActivityAutoScroll()
+  if (activityResumeTimer) {
+    clearTimeout(activityResumeTimer)
+    activityResumeTimer = null
+  }
+}
+function scheduleActivityResume() {
+  if (activityResumeTimer) clearTimeout(activityResumeTimer)
+  activityResumeTimer = setTimeout(() => {
+    activityPaused.value = false
+    activityResumeTimer = null
+    startActivityAutoScroll()
+  }, 400)
+}
+function onActivityPointerEnter() {
+  pauseActivityAutoScroll()
+}
+function onActivityPointerLeave() {
+  scheduleActivityResume()
+}
+function onActivityUserScroll() {
+  if (activityIgnoreScroll) return
+  pauseActivityAutoScroll()
+}
+async function openActivityDialog() {
+  activityDialog.value = true
+  activityDialogError.value = ''
+  activityDialogPage.value = 1
+  await nextTick()
+  activityDialogEl.value?.showModal?.()
+  document.body.style.overflow = 'hidden'
+  await loadActivityDialogPage(1)
+}
+function closeActivityDialog() {
+  activityDialogEl.value?.close?.()
+  activityDialog.value = null
+  activityDialogItems.value = []
+  activityDialogError.value = ''
+  document.body.style.overflow = ''
+}
+async function loadActivityDialogPage(page) {
+  const requested = Math.max(1, Number(page) || 1)
+  activityDialogBusy.value = true
+  activityDialogError.value = ''
+  try {
+    const data = await api.activity({
+      project: project.value,
+      group: group.value,
+      page: requested,
+      pageSize: ACTIVITY_DIALOG_PAGE_SIZE,
+    })
+    const total = Number(data.total || 0)
+    const pages = Math.max(1, Math.ceil(total / ACTIVITY_DIALOG_PAGE_SIZE))
+    activityDialogItems.value = data.items || []
+    activityDialogTotal.value = total
+    activityDialogPage.value = Math.min(pages, Number(data.page || requested))
+  } catch (err) {
+    activityDialogError.value = err.message || '加载动态失败'
+  } finally {
+    activityDialogBusy.value = false
+  }
+}
+function goActivityDialogPage(page) {
+  if (activityDialogBusy.value) return
+  loadActivityDialogPage(page)
 }
 watch(recentActivity, () => { nextTick(measureActivity) }, { deep: true })
+watch(activeNav, (nav) => {
+  if (nav !== 'overview') pauseActivityAutoScroll()
+  else nextTick(measureActivity)
+})
 const dataDate = computed(() => overview.value.meta?.lastFetchedAt || filterOptions.value.meta?.lastFetchedAt || '暂无同步')
 const ledgerTotalPages = computed(() => Math.max(1, Math.ceil((ledger.value.total || 0) / (ledger.value.pageSize || 15))))
 
@@ -306,6 +433,9 @@ onMounted(() => {
 onUnmounted(() => {
   clearInterval(refreshTimer)
   clearInterval(intranetHealthTimer)
+  stopActivityAutoScroll()
+  if (activityResumeTimer) clearTimeout(activityResumeTimer)
+  document.body.style.overflow = ''
   window.removeEventListener('resize', measureActivity)
 })
 </script>
@@ -474,11 +604,11 @@ onUnmounted(() => {
           </article>
         </section>
 
-        <section class="intranet-doc-grid" aria-label="内网文档名称变更">
+        <section class="intranet-doc-grid" aria-label="内网文档更新">
           <article class="panel plans-panel intranet-doc-panel">
             <div class="panel-heading plans-heading">
               <div>
-                <h2>内网文档名称变更（近{{ intranetDocMonitor.windowDays || 7 }}天）</h2>
+                <h2>内网文档更新（近{{ intranetDocMonitor.windowDays || 7 }}天）</h2>
                 <p>{{ intranetDocMonitor.message || '读取监控结果' }}</p>
               </div>
               <span class="panel-kicker">{{ (intranetDocMonitor.events || []).length }} 条</span>
@@ -492,21 +622,27 @@ onUnmounted(() => {
               <table class="dense-table intranet-doc-table">
                 <thead>
                   <tr>
-                    <th>检测时间</th>
+                    <th>类型</th>
+                    <th>发现时间</th>
                     <th>文件夹路径</th>
                     <th>原文件名称</th>
-                    <th>新文件名称</th>
+                    <th>文件名称</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="item in (intranetDocMonitor.events || [])" :key="item.eventId || item.id || `${item.fileId}-${item.detectedAt}`">
+                    <td>
+                      <span class="activity-tag kind" :class="item.eventType === 'added' ? 'kind-added' : 'kind-rename'">
+                        {{ item.eventTypeLabel || (item.eventType === 'added' ? '新增文件' : '名称变更') }}
+                      </span>
+                    </td>
                     <td class="muted-cell date-cell">{{ formatDetectedAt(item.detectedAt) }}</td>
                     <td class="wrap-cell" :title="item.folderPath">{{ item.folderPath || '—' }}</td>
-                    <td class="wrap-cell">{{ item.oldName || '—' }}</td>
+                    <td class="wrap-cell">{{ item.eventType === 'added' ? '—' : (item.oldName || '—') }}</td>
                     <td class="wrap-cell">{{ item.newName || '—' }}</td>
                   </tr>
                   <tr v-if="!(intranetDocMonitor.events || []).length">
-                    <td colspan="4" class="empty-cell">{{ intranetDocMonitor.message || '近 7 天暂无名称变更' }}</td>
+                    <td colspan="5" class="empty-cell">{{ intranetDocMonitor.message || '近 7 天暂无新增或名称变更' }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -518,7 +654,10 @@ onUnmounted(() => {
           <article class="panel plans-panel activity-panel">
             <div class="panel-heading plans-heading">
               <div><h2>近 7 天质量计划动态</h2><p>采集入库后检测到的新增与关注字段变更</p></div>
-              <span class="panel-kicker">{{ recentActivity.length }} 条</span>
+              <div class="toolbar-actions activity-heading-actions">
+                <span class="panel-kicker">{{ recentActivity.length }} 条</span>
+                <button class="text-button" type="button" :disabled="!recentActivity.length" @click="openActivityDialog">查看全部</button>
+              </div>
             </div>
             <div class="activity-table-wrap">
               <table class="activity-table" aria-hidden="true">
@@ -544,15 +683,15 @@ onUnmounted(() => {
               <div
                 ref="activityViewport"
                 class="activity-viewport"
-                :class="{ scrolling: activityOverflow }"
+                :class="{ overflow: activityOverflow, paused: activityPaused }"
+                @pointerenter="onActivityPointerEnter"
+                @pointerleave="onActivityPointerLeave"
+                @wheel="onActivityUserScroll"
+                @touchstart.passive="onActivityUserScroll"
+                @scroll="onActivityUserScroll"
               >
                 <div v-if="!recentActivity.length" class="activity-empty">近 7 天暂无新增或变更</div>
-                <div
-                  v-else
-                  ref="activityList"
-                  class="activity-list"
-                  :style="activityOverflow ? { animationDuration: `${Math.max(18, recentActivity.length * 4)}s` } : null"
-                >
+                <div v-else ref="activityList" class="activity-list">
                 <table class="activity-table">
                     <colgroup>
                       <col class="activity-col-name" />
@@ -563,7 +702,7 @@ onUnmounted(() => {
                       <col class="activity-col-time" />
                     </colgroup>
                     <tbody>
-                      <tr v-for="(item, index) in activityLoop" :key="`${item.code}-${item.kind}-${item.detectedAt}-${index}`">
+                      <tr v-for="(item, index) in recentActivity" :key="`${item.code}-${item.kind}-${item.detectedAt}-${index}`">
                       <td class="plan-name">
                         {{ item.name || '未命名计划' }}
                         <small class="source-badge" :class="item.source === 'cgn' ? 'owner-cgn' : 'owner-ae'">{{ item.sourceLabel }}</small>
@@ -861,6 +1000,79 @@ onUnmounted(() => {
           <p class="help-text">留空保存可清除手动备注。该备注会保留，不受后续数据同步影响。</p>
           <p v-if="noteError" class="error-banner" role="alert">{{ noteError }}</p>
           <div class="toolbar-actions"><button class="ghost-button" :disabled="noteBusy" @click="noteEditor = null">取消</button><button class="primary-button" :disabled="noteBusy || !noteToken" @click="saveNote">{{ noteBusy ? '保存中…' : '保存备注' }}</button></div>
+        </dialog>
+
+        <dialog
+          v-if="activityDialog"
+          ref="activityDialogEl"
+          class="panel activity-all-dialog"
+          aria-labelledby="activity-all-title"
+          @cancel.prevent="closeActivityDialog"
+        >
+          <div class="activity-all-header">
+            <div>
+              <h2 id="activity-all-title">近 7 天质量计划动态</h2>
+              <p class="help-text">当前筛选条件下共 {{ activityDialogTotal }} 条 · 每页 {{ ACTIVITY_DIALOG_PAGE_SIZE }} 条</p>
+            </div>
+            <button class="ghost-button" type="button" @click="closeActivityDialog">关闭</button>
+          </div>
+          <p v-if="activityDialogError" class="error-banner" role="alert">{{ activityDialogError }}</p>
+          <div class="activity-all-table-wrap">
+            <table class="activity-table activity-all-table">
+              <thead>
+                <tr>
+                  <th>来源</th>
+                  <th>文件名称</th>
+                  <th>文件编号</th>
+                  <th>动态类型</th>
+                  <th>变化内容</th>
+                  <th>变化后值</th>
+                  <th>检测时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, index) in activityDialogItems" :key="`dlg-${item.code}-${item.kind}-${item.detectedAt}-${index}`">
+                  <td><small class="source-badge" :class="item.source === 'cgn' ? 'owner-cgn' : 'owner-ae'">{{ item.sourceLabel }}</small></td>
+                  <td class="plan-name wrap-cell">{{ item.name || '未命名计划' }}</td>
+                  <td class="muted-cell wrap-cell">{{ item.displayCode || item.code }}</td>
+                  <td><span class="activity-tag kind" :class="`kind-${item.kind}`">{{ item.kindLabel }}</span></td>
+                  <td class="activity-change-cell wrap-cell">
+                    <p v-if="item.kind === 'added'" class="activity-change">—</p>
+                    <p v-else class="activity-change activity-change-wrap">
+                      <span>{{ activityDisplay(item.oldValue) }}</span><i>→</i><span>{{ activityDisplay(item.newValue) }}</span>
+                    </p>
+                  </td>
+                  <td class="activity-after-cell wrap-cell">
+                    <span v-if="activityAfterText(item) === '—'">—</span>
+                    <span v-else class="status-badge badge-blue">{{ activityAfterText(item) }}</span>
+                  </td>
+                  <td class="muted-cell date-cell activity-time">{{ formatDetectedAt(item.detectedAt) }}</td>
+                </tr>
+                <tr v-if="!activityDialogBusy && !activityDialogItems.length">
+                  <td colspan="7" class="empty-cell">近 7 天暂无新增或变更</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pager catalog-section-pager activity-all-pager" aria-label="动态分页">
+            <span class="catalog-pager-total">共 {{ activityDialogTotal }} 条 · 第 {{ activityDialogPage }} / {{ activityDialogPages }} 页</span>
+            <div class="catalog-page-nav">
+              <button class="ghost-button catalog-page-nav-btn" type="button" :disabled="activityDialogPage <= 1 || activityDialogBusy" @click="goActivityDialogPage(activityDialogPage - 1)">上一页</button>
+              <template v-for="(item, idx) in activityDialogPageItems" :key="`act-page-${item}-${idx}`">
+                <span v-if="item === '…'" class="catalog-page-ellipsis" aria-hidden="true">…</span>
+                <button
+                  v-else
+                  class="catalog-page-num"
+                  type="button"
+                  :class="{ active: item === activityDialogPage }"
+                  :aria-current="item === activityDialogPage ? 'page' : undefined"
+                  :disabled="activityDialogBusy"
+                  @click="goActivityDialogPage(item)"
+                >{{ item }}</button>
+              </template>
+              <button class="ghost-button catalog-page-nav-btn" type="button" :disabled="activityDialogPage >= activityDialogPages || activityDialogBusy" @click="goActivityDialogPage(activityDialogPage + 1)">下一页</button>
+            </div>
+          </div>
         </dialog>
     </main>
   </div>

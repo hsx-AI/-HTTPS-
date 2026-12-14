@@ -255,6 +255,28 @@ class PlanActivityTests(unittest.TestCase):
         self.push(next_cgn, source='cgn')
         self.assertEqual([], self.kinds('cgn'))
 
+    def test_activity_pagination_does_not_truncate_total(self):
+        now = datetime.now().astimezone().isoformat(timespec='seconds')
+        self.activity_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.activity_db)) as conn, conn:
+            activity.ensure_schema(conn)
+            for i in range(25):
+                conn.execute(
+                    "INSERT INTO plan_activity (detected_at, source_id, source_label, record_key, display_code, name, project, unit, kind, old_value, new_value, sync_batch_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [now, 'ae', 'AE 协调平台', f'HYT-P{i:02d}', f'HYT-P{i:02d}', f'分页计划{i}', 'HYT', '1', 'added', '', '', 'page'],
+                )
+        page1 = self.client.get('/api/activity', params={'page': 1, 'pageSize': 10}).json()
+        page3 = self.client.get('/api/activity', params={'page': 3, 'pageSize': 10}).json()
+        full = self.client.get('/api/activity').json()
+        self.assertEqual(25, page1['total'])
+        self.assertEqual(10, len(page1['items']))
+        self.assertEqual(1, page1['page'])
+        self.assertEqual(10, page1['pageSize'])
+        self.assertEqual(25, page3['total'])
+        self.assertEqual(5, len(page3['items']))
+        self.assertEqual(25, len(full['items']))
+        self.assertNotIn('pageSize', full)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -457,15 +457,24 @@ class CrawlAndDiffTests(unittest.TestCase):
             events3 = detect_renames({f.file_id: f for f in renamed2}, renamed2, detected_at=later, batch_id='b4', emit_events=True)
             self.assertEqual([], events3)
 
-            # Add/delete/same-name different id are not renames
+            # New file_id → 新增文件; delete-only / same-name different id handled by file_id
+            from dashboard_api.intranet_doc_monitor.store import EVENT_TYPE_ADDED, EVENT_TYPE_RENAME
             added = list(renamed2) + [FileRecord('9999', 'g', '同名.pdf', '28002', '体管通字（核电）', '', '', '', '')]
             deleted = [f for f in renamed2 if f.file_id != '1001']
-            self.assertEqual([], detect_renames({f.file_id: f for f in renamed2}, added, detected_at=later, batch_id='x', emit_events=True))
-            # delete only
+            added_events = detect_renames({f.file_id: f for f in renamed2}, added, detected_at=later, batch_id='x', emit_events=True)
+            self.assertEqual(1, len(added_events))
+            self.assertEqual(EVENT_TYPE_ADDED, added_events[0].event_type)
+            self.assertEqual('同名.pdf', added_events[0].new_name)
+            self.assertEqual('', added_events[0].old_name)
+            # delete only → no events
             self.assertEqual([], detect_renames({f.file_id: f for f in renamed2}, deleted, detected_at=later, batch_id='y', emit_events=True))
-            # different id same name
+            # different id same name → treated as 新增 (stable file_id), not rename of the other file
             other = [FileRecord('8888', 'g2', '根文件-0-改名B.pdf', '28002', '体管通字（核电）', '', '', '', '')]
-            self.assertEqual([], detect_renames({f.file_id: f for f in renamed2}, other, detected_at=later, batch_id='z', emit_events=True))
+            other_events = detect_renames({f.file_id: f for f in renamed2}, other, detected_at=later, batch_id='z', emit_events=True)
+            self.assertEqual(1, len(other_events))
+            self.assertEqual(EVENT_TYPE_ADDED, other_events[0].event_type)
+            self.assertEqual('8888', other_events[0].file_id)
+            self.assertTrue(all(e.event_type == EVENT_TYPE_RENAME for e in events2))
         finally:
             self._unpatch(client_mod)
 
@@ -613,11 +622,87 @@ class MigrationAndPackagingTests(unittest.TestCase):
             root = Path(tmp)
             db = root / 'intranet_document_monitor.db'
             first = store.migrate(db, root / 'backups')
-            self.assertEqual([1], first['applied'])
+            self.assertEqual([1, 2], first['applied'])
             second = store.migrate(db, root / 'backups')
             self.assertEqual([], second['applied'])
             plan = store.plan(db)
             self.assertEqual([], plan['pending'])
+
+    def test_event_type_migration_preserves_rename_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'legacy.db'
+            # Apply only v1 schema, then insert a legacy rename row, then migrate to v2.
+            with sqlite3.connect(db) as conn:
+                conn.executescript(store.SCHEMA_MIGRATIONS[0][2])
+                conn.execute(
+                    'INSERT INTO schema_migrations VALUES (1, ?, ?)',
+                    ('intranet_doc_monitor_core', datetime.now(BEIJING).isoformat(timespec='seconds')),
+                )
+                now = datetime.now(BEIJING).isoformat(timespec='seconds')
+                conn.execute(
+                    """
+                    INSERT INTO name_change_events
+                    (detected_at, file_id, file_guid, folder_path, old_name, new_name, collect_batch_id)
+                    VALUES (?, '42', 'g', '体管通字（核电）/甲', '旧.pdf', '新.pdf', 'legacy')
+                    """,
+                    (now,),
+                )
+                conn.commit()
+            upgraded = store.migrate(db, root / 'backups')
+            self.assertEqual([2], upgraded['applied'])
+            conn = store.connect(db)
+            recent = store.list_recent_events(conn)
+            conn.close()
+            self.assertEqual(1, len(recent))
+            self.assertEqual('rename', recent[0]['eventType'])
+            self.assertEqual('名称变更', recent[0]['eventTypeLabel'])
+            self.assertEqual('旧.pdf', recent[0]['oldName'])
+            self.assertEqual('新.pdf', recent[0]['newName'])
+            # Idempotent
+            self.assertEqual([], store.migrate(db, root / 'backups')['applied'])
+
+    def test_added_then_rename_shows_latest_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'm.db'
+            store.migrate(db)
+            t0 = datetime.now(BEIJING).isoformat(timespec='seconds')
+            t1 = (datetime.now(BEIJING) + timedelta(seconds=2)).isoformat(timespec='seconds')
+            baseline = [FileRecord('7', 'g', '初版.pdf', '28002', '体管通字（核电）/子', '', '', '', '')]
+            conn = store.connect(db)
+            store.commit_successful_collect(
+                conn, batch_id='b0', files=baseline, folders=[], events=[], collected_at=t0,
+                baseline_ready=True, message='baseline',
+            )
+            added = baseline + [FileRecord('8', 'g8', '新增.pdf', '99', '体管通字（核电）/子', '', '', '', '')]
+            events_add = detect_renames({f.file_id: f for f in baseline}, added, detected_at=t0, batch_id='b1', emit_events=True)
+            self.assertEqual(['added'], [e.event_type for e in events_add])
+            store.commit_successful_collect(
+                conn, batch_id='b1', files=added, folders=[], events=events_add, collected_at=t0,
+                baseline_ready=True, message='add',
+            )
+            renamed = [
+                FileRecord('7', 'g', '初版.pdf', '28002', '体管通字（核电）/子', '', '', '', ''),
+                FileRecord('8', 'g8', '新增-改名.pdf', '99', '体管通字（核电）/子', '', '', '', ''),
+            ]
+            events_ren = detect_renames({f.file_id: f for f in added}, renamed, detected_at=t1, batch_id='b2', emit_events=True)
+            self.assertEqual(['rename'], [e.event_type for e in events_ren])
+            store.commit_successful_collect(
+                conn, batch_id='b2', files=renamed, folders=[], events=events_ren, collected_at=t1,
+                baseline_ready=True, message='rename',
+            )
+            recent = store.list_recent_events(conn)
+            conn.close()
+            by_id = {item['fileId']: item for item in recent}
+            self.assertEqual('rename', by_id['8']['eventType'])
+            self.assertEqual('新增.pdf', by_id['8']['oldName'])
+            self.assertEqual('新增-改名.pdf', by_id['8']['newName'])
+            # Same-name different folders remain distinct file_ids
+            same_name_a = FileRecord('11', 'ga', '同名.pdf', '1', '体管通字（核电）/A', '', '', '', '')
+            same_name_b = FileRecord('12', 'gb', '同名.pdf', '2', '体管通字（核电）/B', '', '', '', '')
+            ev = detect_renames({}, [same_name_a, same_name_b], detected_at=t1, batch_id='bx', emit_events=True)
+            self.assertEqual(2, len(ev))
+            self.assertEqual({'11', '12'}, {e.file_id for e in ev})
 
     def test_migrations_plan_includes_intranet(self):
         with tempfile.TemporaryDirectory() as tmp:

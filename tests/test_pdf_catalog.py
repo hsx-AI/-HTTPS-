@@ -123,6 +123,72 @@ class PdfCatalogTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         self.assertIn('没有可提取的文本层', response.json()['detail'])
 
+    def test_auth_verify_endpoint(self):
+        self.assertEqual(401, self.client.post('/api/catalog/auth/verify').status_code)
+        self.assertEqual(401, self.client.post('/api/catalog/auth/verify', headers={'Authorization': 'Bearer wrong'}).status_code)
+        ok = self.client.post('/api/catalog/auth/verify', headers=self.auth)
+        self.assertEqual(200, ok.status_code, ok.text)
+        self.assertEqual({'ok': True}, ok.json())
+        # Write endpoints still require auth even after a successful verify call.
+        self.assertEqual(401, self.client.post('/api/catalog/pdf/batches/1/rows', json={'values': [''] * 11}).status_code)
+
+    def test_manual_add_row_persist_and_no_fake_page(self):
+        saved = self.client.post('/api/catalog/pdf/import?filename=手工验证.pdf', content=make_pdf(first=2, second=1), headers=self.auth)
+        self.assertEqual(200, saved.status_code, saved.text)
+        batch_id = saved.json()['batchId']
+        before = self.client.get(f'/api/catalog/pdf/batches/{batch_id}').json()
+        self.assertEqual(3, before['total'])
+        max_index = max(row['rowIndex'] for row in before['rows'])
+
+        empty = self.client.post(
+            f'/api/catalog/pdf/batches/{batch_id}/rows',
+            headers=self.auth,
+            json={'values': [''] * 11},
+        )
+        self.assertEqual(400, empty.status_code)
+        self.assertIn('质量计划名称或文件编号', empty.json()['detail'])
+
+        unauthorized = self.client.post(
+            f'/api/catalog/pdf/batches/{batch_id}/rows',
+            json={'values': ['99', '手工计划', 'MANUAL-UI-001', 'IN-99', '', 'A', '', '', '', '', '虚构单位']},
+        )
+        self.assertEqual(401, unauthorized.status_code)
+
+        added = self.client.post(
+            f'/api/catalog/pdf/batches/{batch_id}/rows',
+            headers=self.auth,
+            json={'values': ['99', '手工计划', 'MANUAL-UI-001', 'IN-99', 'Q1', 'A', '2026-12-11', '', '待审批', '', '虚构单位']},
+        )
+        self.assertEqual(200, added.status_code, added.text)
+        body = added.json()
+        self.assertTrue(body['manual'])
+        self.assertIsNone(body['page'])
+        self.assertIsNone(body['tableRow'])
+        self.assertEqual(max_index + 1, body['rowIndex'])
+        self.assertEqual(4, body['rowCount'])
+        self.assertEqual(f'{batch_id}:{body["rowIndex"]}', body['rowId'])
+
+        # Simulate restart: new client against same temp catalog path.
+        self.client.close()
+        self.client = TestClient(app)
+        batches = self.client.get('/api/catalog/pdf/batches').json()['batches']
+        self.assertEqual(1, len(batches))
+        self.assertEqual(4, batches[0]['rowCount'])
+        loaded = self.client.get(f'/api/catalog/pdf/batches/{batch_id}?pageSize=500').json()
+        manual = next(row for row in loaded['rows'] if row['values'][2] == 'MANUAL-UI-001')
+        self.assertTrue(manual['manual'])
+        self.assertIsNone(manual['page'])
+        self.assertEqual(body['rowIndex'], manual['rowIndex'])
+
+        edited = self.client.put(
+            f'/api/catalog/pdf/batches/{batch_id}/rows/{manual["rowIndex"]}',
+            headers=self.auth,
+            json={'values': ['99', '手工计划-已改', 'MANUAL-UI-001', 'IN-99', 'Q1', 'B', '2026-12-11', '', '待审批', '', '虚构单位']},
+        )
+        self.assertEqual(200, edited.status_code, edited.text)
+        self.assertEqual('手工计划-已改', edited.json()['values'][1])
+        self.assertIsNone(edited.json()['page'])
+
 
 if __name__ == '__main__':
     unittest.main()

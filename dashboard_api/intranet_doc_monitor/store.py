@@ -14,6 +14,13 @@ from ..db import resolve_db_path
 WINDOW_DAYS = 7
 BEIJING = timezone(timedelta(hours=8))
 
+EVENT_TYPE_RENAME = 'rename'
+EVENT_TYPE_ADDED = 'added'
+EVENT_TYPE_LABELS = {
+    EVENT_TYPE_RENAME: '名称变更',
+    EVENT_TYPE_ADDED: '新增文件',
+}
+
 SCHEMA_MIGRATIONS: list[tuple[int, str, str]] = [
     (
         1,
@@ -78,6 +85,14 @@ SCHEMA_MIGRATIONS: list[tuple[int, str, str]] = [
         );
         """,
     ),
+    (
+        2,
+        'intranet_doc_event_type',
+        """
+        ALTER TABLE name_change_events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'rename';
+        CREATE INDEX IF NOT EXISTS idx_name_change_type ON name_change_events (event_type, detected_at DESC);
+        """,
+    ),
 ]
 
 
@@ -112,6 +127,7 @@ class NameChangeEvent:
     old_name: str
     new_name: str
     collect_batch_id: str = ''
+    event_type: str = EVENT_TYPE_RENAME
 
 
 def db_path() -> Path:
@@ -348,8 +364,8 @@ def commit_successful_collect(
         conn.executemany(
             """
             INSERT INTO name_change_events (
-                detected_at, file_id, file_guid, folder_path, old_name, new_name, collect_batch_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                detected_at, file_id, file_guid, folder_path, old_name, new_name, collect_batch_id, event_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -360,6 +376,7 @@ def commit_successful_collect(
                     e.old_name,
                     e.new_name,
                     e.collect_batch_id or batch_id,
+                    e.event_type or EVENT_TYPE_RENAME,
                 )
                 for e in event_list
             ],
@@ -396,16 +413,20 @@ def commit_successful_collect(
 
 
 def list_recent_events(conn: sqlite3.Connection, *, since: str | None = None) -> list[dict]:
-    """Latest rename per file_id, then keep those whose latest event is within the 7-day window.
+    """Latest event per file_id (added or rename), kept when that latest event is within 7 days.
 
     History rows stay in the DB; only the overview payload is deduped. Display window
     restarts from the latest event's detected_at for that file — not from older ones.
     """
     cutoff = since or window_start_iso()
     # Latest event per file_id by (detected_at DESC, id DESC), then keep those still inside the window.
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(name_change_events)')}
+    has_event_type = 'event_type' in columns
+    type_select = 'e.event_type' if has_event_type else f"'{EVENT_TYPE_RENAME}' AS event_type"
     rows = conn.execute(
-        """
-        SELECT e.id, e.detected_at, e.folder_path, e.old_name, e.new_name, e.file_id, e.file_guid
+        f"""
+        SELECT e.id, e.detected_at, e.folder_path, e.old_name, e.new_name, e.file_id, e.file_guid,
+               {type_select}
         FROM name_change_events e
         WHERE NOT EXISTS (
             SELECT 1 FROM name_change_events newer
@@ -420,16 +441,19 @@ def list_recent_events(conn: sqlite3.Connection, *, since: str | None = None) ->
         """,
         (cutoff,),
     ).fetchall()
-    return [
-        {
+    items = []
+    for row in rows:
+        event_type = (row['event_type'] or EVENT_TYPE_RENAME).strip() or EVENT_TYPE_RENAME
+        items.append({
             'id': int(row['id']),
             'eventId': int(row['id']),
             'detectedAt': row['detected_at'],
             'folderPath': row['folder_path'],
-            'oldName': row['old_name'],
-            'newName': row['new_name'],
+            'oldName': row['old_name'] or '',
+            'newName': row['new_name'] or '',
             'fileId': str(row['file_id']),
             'fileGuid': row['file_guid'] or '',
-        }
-        for row in rows
-    ]
+            'eventType': event_type,
+            'eventTypeLabel': EVENT_TYPE_LABELS.get(event_type, event_type),
+        })
+    return items

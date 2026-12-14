@@ -35,9 +35,14 @@ def get_overview_section() -> dict:
                 elif state == 'error':
                     message = status.get('message') or '最近一次采集失败，已保留上次有效基线'
                 elif baseline and not events:
-                    message = '基线已建立，近 7 天暂无名称变更（每文件仅展示最新一次）'
+                    message = '基线已建立，近 7 天暂无新增或名称变更（每文件仅展示最新一次发现）'
                 elif baseline:
-                    message = f'近 {WINDOW_DAYS} 天检测到 {len(events)} 个文件有名称变更（每文件仅最新一次）'
+                    added_n = sum(1 for item in events if item.get('eventType') == 'added')
+                    rename_n = sum(1 for item in events if item.get('eventType') != 'added')
+                    message = (
+                        f'近 {WINDOW_DAYS} 天 {len(events)} 个文件有更新'
+                        f'（新增 {added_n} / 改名 {rename_n}；每文件仅最新一次发现）'
+                    )
                 else:
                     message = status.get('message') or '采集状态未知'
                 if not creds_ok and baseline:

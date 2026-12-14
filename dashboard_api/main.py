@@ -233,9 +233,22 @@ def intranet_doc_monitor_health() -> dict:
 
 
 @app.get("/api/activity")
-def plan_activity(project: str = Query("全部"), group: str = Query("全部")) -> dict:
+def plan_activity(
+    project: str = Query("全部"),
+    group: str = Query("全部"),
+    page: int = Query(1, ge=1),
+    pageSize: int = Query(0, ge=0, le=100),
+) -> dict:
+    """Read-only activity feed. pageSize=0 returns the full 7-day window (overview marquee)."""
     items = activity.list_recent(project, group)
-    return {'items': items, 'total': len(items), 'windowDays': activity.WINDOW_DAYS}
+    total = len(items)
+    payload = {'items': items, 'total': total, 'windowDays': activity.WINDOW_DAYS}
+    if pageSize > 0:
+        start = (page - 1) * pageSize
+        payload['items'] = items[start:start + pageSize]
+        payload['page'] = page
+        payload['pageSize'] = pageSize
+    return payload
 
 
 @app.get("/api/documents")
@@ -334,6 +347,13 @@ async def limited_body(request: Request, limit=10*1024*1024) -> bytes:
     return b''.join(chunks)
 
 
+@app.post('/api/catalog/auth/verify')
+def verify_catalog_auth(authorization: str = Header(default='')) -> dict:
+    """Validate maintenance token without performing a write. Never echoes the token."""
+    authorize_catalog(authorization)
+    return {'ok': True}
+
+
 @app.post('/api/catalog/preview')
 async def preview_catalog(request: Request, filename: str = Query(...), sheet: str = Query(''), authorization: str = Header(default='')):
     authorize_catalog(authorization)
@@ -404,6 +424,18 @@ def get_pdf_batch(batch_id: int, page: int = Query(1, ge=1), pageSize: int = Que
     return result
 
 
+@app.post('/api/catalog/pdf/batches/{batch_id}/rows')
+async def add_pdf_batch_row(batch_id: int, request: Request, authorization: str = Header(default='')):
+    authorize_catalog(authorization)
+    try:
+        data = json.loads(await limited_body(request, 1024 * 1024))
+        if not isinstance(data, dict):
+            raise ValueError('行数据格式无效')
+        return pdf_catalog.add_row(batch_id, data.get('values'))
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.put('/api/catalog/pdf/batches/{batch_id}/rows/{row_index}')
 async def update_pdf_batch_row(batch_id: int, row_index: int, request: Request, authorization: str = Header(default='')):
     authorize_catalog(authorization)
@@ -412,10 +444,6 @@ async def update_pdf_batch_row(batch_id: int, row_index: int, request: Request, 
         if not isinstance(data, dict):
             raise ValueError('行数据格式无效')
         values = data.get('values')
-        # Reject client attempts to rewrite identity metadata.
-        for banned in ('batchId', 'rowIndex', 'rowId', 'id'):
-            if banned in data and banned != 'values':
-                pass
         return pdf_catalog.update_row(batch_id, row_index, values)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -456,6 +484,7 @@ def compare_pdf_sections(
     mineOnlyPage: int = Query(1, ge=1),
     ownerOnlyPage: int = Query(1, ge=1),
     reviewPage: int = Query(1, ge=1),
+    pageSize: int = Query(10, ge=1, le=100),
     batchIds: str | None = Query(default=None),
 ):
     return pdf_comparison.compare_sections(
@@ -464,6 +493,7 @@ def compare_pdf_sections(
             'oneToMany': oneToManyPage, 'otherMatched': otherMatchedPage,
             'mineOnly': mineOnlyPage, 'ownerOnly': ownerOnlyPage, 'review': reviewPage,
         },
+        page_size=pageSize,
         batch_ids_raw=batchIds,
     )
 

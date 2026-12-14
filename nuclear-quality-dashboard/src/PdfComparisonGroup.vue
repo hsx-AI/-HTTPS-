@@ -20,7 +20,6 @@ defineProps({ group: { type: Object, required: true } })
           <strong>{{ item.name || '未命名计划' }}</strong>
           <p>原始文件编号：{{ item.originalCode || '文件编号缺失' }}</p>
           <p>厂内编号：{{ item.internalCode || '未提供' }} · 版本号：{{ item.version || '未提供' }}</p>
-          <p>审批/实施状态：{{ item.status || '未提供' }} · PDF 第 {{ item.page }} 页 · 行 {{ item.rowIndex }}</p>
           <p v-if="item.filename" class="muted-cell">来源清单：{{ item.filename }}</p>
         </div>
       </div>

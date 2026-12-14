@@ -10,6 +10,8 @@ from pathlib import Path
 from .client import IntranetDocClient, MonitorClientError
 from .config import MonitorConfig, load_config, redact_error
 from .store import (
+    EVENT_TYPE_ADDED,
+    EVENT_TYPE_RENAME,
     FileRecord,
     FolderRecord,
     NameChangeEvent,
@@ -174,7 +176,7 @@ def crawl_tree(client: IntranetDocClient, config: MonitorConfig) -> tuple[list[F
     return enriched_files, list(folders.values())
 
 
-def detect_renames(
+def detect_file_events(
     previous: dict[str, FileRecord],
     current: list[FileRecord],
     *,
@@ -182,7 +184,12 @@ def detect_renames(
     batch_id: str,
     emit_events: bool,
 ) -> list[NameChangeEvent]:
-    """Same file id with different name → rename. Adds/deletes/moves are not rename events."""
+    """Compare by stable file_id only.
+
+    - file_id present now, absent in last successful snapshot → 新增文件
+    - same file_id, different name → 名称变更
+    Deletes/moves without rename do not emit events. First baseline must pass emit_events=False.
+    """
     if not emit_events:
         return []
     events: list[NameChangeEvent] = []
@@ -190,6 +197,18 @@ def detect_renames(
     for file_id, new_item in current_map.items():
         old_item = previous.get(file_id)
         if not old_item:
+            events.append(
+                NameChangeEvent(
+                    detected_at=detected_at,
+                    file_id=file_id,
+                    file_guid=new_item.file_guid,
+                    folder_path=new_item.folder_path,
+                    old_name='',
+                    new_name=new_item.name,
+                    collect_batch_id=batch_id,
+                    event_type=EVENT_TYPE_ADDED,
+                )
+            )
             continue
         if old_item.name != new_item.name:
             events.append(
@@ -201,9 +220,28 @@ def detect_renames(
                     old_name=old_item.name,
                     new_name=new_item.name,
                     collect_batch_id=batch_id,
+                    event_type=EVENT_TYPE_RENAME,
                 )
             )
     return events
+
+
+def detect_renames(
+    previous: dict[str, FileRecord],
+    current: list[FileRecord],
+    *,
+    detected_at: str,
+    batch_id: str,
+    emit_events: bool,
+) -> list[NameChangeEvent]:
+    """Backward-compatible alias: full change detection (added + rename)."""
+    return detect_file_events(
+        previous,
+        current,
+        detected_at=detected_at,
+        batch_id=batch_id,
+        emit_events=emit_events,
+    )
 
 
 def fingerprint_files(files: list[FileRecord]) -> str:
@@ -239,20 +277,23 @@ def run_collect(config: MonitorConfig | None = None, *, client: IntranetDocClien
             batch_seed = fingerprint_files(files) + '|' + collected_at
             batch_id = hashlib.sha256(batch_seed.encode('utf-8')).hexdigest()[:32]
 
-            # First successful full crawl establishes baseline without rename flood.
+            # First successful full crawl establishes baseline without flooding 新增/改名.
             emit_events = had_snapshot and baseline_ready
-            events = detect_renames(
+            events = detect_file_events(
                 previous,
                 files,
                 detected_at=collected_at,
                 batch_id=batch_id,
                 emit_events=emit_events,
             )
-            message = (
-                '首次基线已建立，暂无名称变更'
-                if not emit_events
-                else f'采集成功，检测到 {len(events)} 条名称变更'
-            )
+            added_n = sum(1 for e in events if e.event_type == EVENT_TYPE_ADDED)
+            rename_n = sum(1 for e in events if e.event_type == EVENT_TYPE_RENAME)
+            if not emit_events:
+                message = '首次基线已建立，仅记录现状，不产生新增或名称变更事件'
+            elif events:
+                message = f'采集成功，新增文件 {added_n} 条，名称变更 {rename_n} 条'
+            else:
+                message = '采集成功，无新增文件或名称变更'
             commit_successful_collect(
                 conn,
                 batch_id=batch_id,

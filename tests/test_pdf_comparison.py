@@ -92,6 +92,68 @@ class PdfComparisonTests(unittest.TestCase):
         self.assertEqual(61, result['total'])  # 55 PDF codes plus five AE and one blank AE code.
         self.assertIn('00A-055', [g['matchCode'] for g in result['groups']])
 
+    def test_section_pages_are_independent_and_cover_full_result(self):
+        data = pdf_catalog.extract(make_pdf())
+        pdf_catalog.save(data, '分页虚构清单.pdf')
+        first = self.client.get('/api/catalog/pdf/comparison/sections', params={'pageSize': 10, 'mineOnlyPage': 1}).json()
+        mine = first['sections']['mineOnly']
+        self.assertEqual(10, mine['pageSize'])
+        self.assertGreaterEqual(mine['total'], 11)
+        self.assertEqual(10, len(mine['groups']))
+        self.assertEqual(1, mine['page'])
+        self.assertEqual((mine['total'] + 9) // 10, mine['pageCount'])
+        page2 = self.client.get(
+            '/api/catalog/pdf/comparison/sections',
+            params={'pageSize': 10, 'mineOnlyPage': 2, 'oneToManyPage': 1, 'ownerOnlyPage': 1},
+        ).json()['sections']
+        self.assertEqual(2, page2['mineOnly']['page'])
+        self.assertEqual(1, page2['oneToMany']['page'])
+        self.assertNotEqual(
+            {g['matchCode'] for g in mine['groups']},
+            {g['matchCode'] for g in page2['mineOnly']['groups']},
+        )
+        # Out-of-range page clamps instead of returning an empty slice past the end.
+        clamped = self.client.get(
+            '/api/catalog/pdf/comparison/sections',
+            params={'pageSize': 10, 'mineOnlyPage': 999},
+        ).json()['sections']['mineOnly']
+        self.assertEqual(clamped['pageCount'], clamped['page'])
+        self.assertTrue(clamped['groups'])
+        # Groups stay intact: mine and owners for a one-to-many group travel together.
+        for group in first['sections']['oneToMany']['groups']:
+            self.assertEqual(group['mineCount'], len(group['mine']))
+            self.assertEqual(group['ownerCount'], len(group['owners']))
+
+    def test_manual_row_participates_in_comparison(self):
+        self.env.stop()
+        self.env = patch.dict(os.environ, {
+            'ECS_DB_PATH': str(self.ae),
+            'CGN_DB_PATH': str(self.cgn),
+            'PLAN_CATALOG_PATH': str(self.catalog),
+            'DASHBOARD_ADMIN_TOKEN': 'test-admin',
+        })
+        self.env.start()
+        self.client.close()
+        self.client = TestClient(app)
+        self.save_pdf(['KEEP-1', 'KEEP-2', 'KEEP-3', 'KEEP-4', 'KEEP-5', 'KEEP-6'])
+        batch_id = self.client.get('/api/catalog/pdf/batches').json()['batches'][0]['batchId']
+        added = self.client.post(
+            f'/api/catalog/pdf/batches/{batch_id}/rows',
+            headers={'Authorization': 'Bearer test-admin'},
+            json={'values': ['7', '手工对比计划', 'MANUAL-CMP-001', 'IN-M', '', 'A', '', '', '', '', '虚构单位']},
+        )
+        self.assertEqual(200, added.status_code, added.text)
+        self.assertIsNone(added.json()['page'])
+        sections = self.client.get(
+            '/api/catalog/pdf/comparison/sections',
+            params={'batchIds': str(batch_id), 'pageSize': 50},
+        ).json()['sections']
+        mine_codes = {g['matchCode'] for g in sections['mineOnly']['groups']}
+        self.assertIn('MANUAL-CMP-001', mine_codes)
+        manual_group = next(g for g in sections['mineOnly']['groups'] if g['matchCode'] == 'MANUAL-CMP-001')
+        self.assertEqual(1, manual_group['mineCount'])
+        self.assertIsNone(manual_group['mine'][0]['page'])
+
 
 if __name__ == '__main__':
     unittest.main()

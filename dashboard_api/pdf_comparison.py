@@ -205,9 +205,14 @@ def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 2
 SECTION_KEYS = ('oneToMany', 'otherMatched', 'mineOnly', 'ownerOnly', 'review')
 
 
-def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20, batch_ids_raw: str | None = None) -> dict:
-    """Three visible buckets plus two expandable lists, with independent pagination."""
+def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 10, batch_ids_raw: str | None = None) -> dict:
+    """Three visible buckets plus two expandable lists, with independent pagination.
+
+    Full matching runs first (not truncated), then each section is sliced into pages of
+    whole file-number groups so mine/owner rows in one group never split across pages.
+    """
     pages = pages or {}
+    page_size = max(1, int(page_size))
     result = compare(q=q, page=1, page_size=10_000_000, batch_ids_raw=batch_ids_raw)
     if not result.get('hasPdf'):
         return {
@@ -217,7 +222,7 @@ def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20
             'batches': result.get('batches') or [],
             'batch': result.get('batch'),
             'message': result.get('message') or '',
-            'sections': {key: {'total': 0, 'page': 1, 'pageSize': page_size, 'groups': []} for key in SECTION_KEYS},
+            'sections': {key: {'total': 0, 'page': 1, 'pageSize': page_size, 'pageCount': 1, 'groups': []} for key in SECTION_KEYS},
         }
     buckets = {key: [] for key in SECTION_KEYS}
     for group in result['groups']:
@@ -232,11 +237,16 @@ def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 20
         buckets[key].append(group)
     sections = {}
     for key, groups in buckets.items():
+        total = len(groups)
+        page_count = max(1, (total + page_size - 1) // page_size) if total else 1
         page = max(1, int(pages.get(key, 1)))
+        if page > page_count:
+            page = page_count
         sections[key] = {
-            'total': len(groups),
+            'total': total,
             'page': page,
             'pageSize': page_size,
+            'pageCount': page_count,
             'groups': groups[(page - 1) * page_size:page * page_size],
         }
     return {

@@ -99,6 +99,33 @@ def _normalize_row_values(values) -> list[str]:
     return ['' if cell is None else str(cell) for cell in values]
 
 
+def _validate_editable_values(values: list[str]) -> list[str]:
+    normalized_values = _normalize_row_values(values)
+    name = normalized_values[1].strip()
+    code = normalized_values[2].strip()
+    if not name and not code:
+        raise ValueError('请至少填写质量计划名称或文件编号')
+    return normalized_values
+
+
+def _page_fields(page_number, table_row) -> dict:
+    """Manual rows store page_number=0; never expose a fabricated PDF page."""
+    try:
+        page = int(page_number or 0)
+    except (TypeError, ValueError):
+        page = 0
+    try:
+        table = int(table_row or 0)
+    except (TypeError, ValueError):
+        table = 0
+    manual = page <= 0
+    return {
+        'page': None if manual else page,
+        'tableRow': None if manual else table,
+        'manual': manual,
+    }
+
+
 def save(extracted: dict, filename: str) -> dict:
     """Persist an extract() result as a new batch (re-parse path; prefer save_from_preview for edits)."""
     return save_from_preview({
@@ -222,8 +249,7 @@ def get_batch(batch_id: int, page: int = 1, page_size: int = 50) -> dict:
                     'index': r['row_index'],
                     'rowIndex': r['row_index'],
                     'rowId': f"{batch['id']}:{r['row_index']}",
-                    'page': r['page_number'],
-                    'tableRow': r['table_row'],
+                    **_page_fields(r['page_number'], r['table_row']),
                     'values': json.loads(r['values_json']),
                 }
                 for r in rows
@@ -290,15 +316,62 @@ def load_all_rows_for_batches(batch_ids: list[int]) -> tuple[list[dict], list[di
                 'index': int(r['row_index']),
                 'rowIndex': int(r['row_index']),
                 'rowId': f"{bid}:{r['row_index']}",
-                'page': int(r['page_number']),
-                'tableRow': int(r['table_row']),
+                **_page_fields(r['page_number'], r['table_row']),
                 'values': values,
             })
         return batches, mine
 
 
+def add_row(batch_id: int, values: list) -> dict:
+    """Append a manual row to an existing batch. No PDF page is invented."""
+    normalized_values = _validate_editable_values(values)
+    path = catalog_path()
+    if not path.exists():
+        raise ValueError('清单不存在')
+    with closing(sqlite3.connect(path)) as conn, conn:
+        ensure_schema(conn)
+        conn.row_factory = sqlite3.Row
+        batch = conn.execute(
+            'SELECT id, filename, row_count FROM pdf_catalog_batches WHERE id=?',
+            (int(batch_id),),
+        ).fetchone()
+        if batch is None:
+            raise ValueError('清单不存在')
+        current_count = int(batch['row_count'] or 0)
+        if current_count >= MAX_ROWS:
+            raise ValueError('清单最多支持 10000 条记录')
+        max_index = conn.execute(
+            'SELECT COALESCE(MAX(row_index), 0) AS max_index FROM pdf_catalog_rows WHERE batch_id=?',
+            (int(batch_id),),
+        ).fetchone()['max_index']
+        row_index = int(max_index) + 1
+        # page_number/table_row = 0 marks a manual row (serialized as null, never a fake PDF page).
+        conn.execute(
+            'INSERT INTO pdf_catalog_rows (batch_id, row_index, page_number, table_row, values_json) VALUES (?, ?, 0, 0, ?)',
+            (int(batch_id), row_index, json.dumps(normalized_values, ensure_ascii=False)),
+        )
+        new_count = current_count + 1
+        conn.execute(
+            'UPDATE pdf_catalog_batches SET row_count=? WHERE id=?',
+            (new_count, int(batch_id)),
+        )
+        filename = batch['filename']
+    return {
+        'ok': True,
+        'batchId': int(batch_id),
+        'rowIndex': row_index,
+        'rowId': f'{int(batch_id)}:{row_index}',
+        'values': normalized_values,
+        'page': None,
+        'tableRow': None,
+        'manual': True,
+        'rowCount': new_count,
+        'filename': filename,
+    }
+
+
 def update_row(batch_id: int, row_index: int, values: list) -> dict:
-    normalized_values = _normalize_row_values(values)
+    normalized_values = _validate_editable_values(values)
     path = catalog_path()
     if not path.exists():
         raise ValueError('清单不存在')
@@ -309,7 +382,7 @@ def update_row(batch_id: int, row_index: int, values: list) -> dict:
         if batch is None:
             raise ValueError('清单不存在')
         existing = conn.execute(
-            'SELECT 1 FROM pdf_catalog_rows WHERE batch_id=? AND row_index=?',
+            'SELECT page_number, table_row FROM pdf_catalog_rows WHERE batch_id=? AND row_index=?',
             (int(batch_id), int(row_index)),
         ).fetchone()
         if existing is None:
@@ -319,6 +392,7 @@ def update_row(batch_id: int, row_index: int, values: list) -> dict:
             (json.dumps(normalized_values, ensure_ascii=False), int(batch_id), int(row_index)),
         )
         filename = batch['filename']
+        page_meta = _page_fields(existing['page_number'], existing['table_row'])
     return {
         'ok': True,
         'batchId': int(batch_id),
@@ -326,6 +400,7 @@ def update_row(batch_id: int, row_index: int, values: list) -> dict:
         'rowId': f'{int(batch_id)}:{int(row_index)}',
         'values': normalized_values,
         'filename': filename,
+        **page_meta,
     }
 
 
