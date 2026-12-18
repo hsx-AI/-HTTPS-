@@ -598,7 +598,7 @@ onMounted(() => {})
         <button class="primary-button" :disabled="busy" @click="toggleImport">{{ importOpen ? '取消导入' : '导入清单' }}</button>
       </div>
     </div>
-    <p class="help-text">PDF 按固定 11 列识别；可多选多份 PDF，分别预览纠错后确认导入。Excel/CSV 仍可导入，但不参与下方 PDF 对比。勾选状态保存在本浏览器。</p>
+    <p class="help-text">PDF 按 11 列表格结构识别（允许表头文字差异）；可多选多份 PDF，分别预览纠错后确认导入。Excel/CSV 仍可导入，但不参与下方 PDF 对比。勾选状态保存在本浏览器。</p>
     <p v-if="props.company" class="filter-summary">当前供方：{{ props.company }} <button class="text-button" @click="emit('clear-company')">清除供方筛选</button></p>
     <div v-if="notice" class="success-banner" role="status">{{ notice }}</div>
     <div v-if="importError" class="error-banner" role="alert">{{ importError }}</div>
@@ -649,12 +649,18 @@ onMounted(() => {})
         </div>
         <div v-if="job.error" class="error-banner" role="alert">{{ job.error }}</div>
         <div v-if="job.preview">
-          <p class="help-text">识别到 {{ job.preview.matchedPageCount }} 页，共 {{ job.preview.rowCount }} 条。可直接改单元格后再确认导入（不会重新解析 PDF）。</p>
+          <p class="help-text">识别到 {{ job.preview.matchedPageCount }} / {{ job.preview.totalPages }} 页，共 {{ job.preview.rowCount }} 条。可直接改单元格后再确认导入（不会重新解析 PDF）。</p>
+          <div v-if="job.preview.columnOrderWarnings?.length" class="warning-banner" role="alert">
+            <strong>列顺序核对提示：</strong>
+            <ul class="warning-list">
+              <li v-for="(item, wIdx) in job.preview.columnOrderWarnings" :key="wIdx">{{ item.message }}</li>
+            </ul>
+          </div>
           <div class="table-scroll pdf-preview-scroll" tabindex="0">
             <table class="dense-table pdf-full-table">
               <thead><tr><th v-for="header in job.preview.headers" :key="header">{{ header }}</th></tr></thead>
               <tbody>
-                <tr v-for="(row, i) in job.preview.rows" :key="i">
+                <tr v-for="(row, i) in job.preview.rows" :key="i" :title="row.page ? `第 ${row.page} 页 第 ${row.tableRow} 行` : ''">
                   <td v-for="(cell, j) in row.values" :key="j">
                     <input v-model="row.values[j]" class="cell-edit" />
                   </td>

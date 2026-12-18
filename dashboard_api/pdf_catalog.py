@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -14,18 +15,275 @@ HEADERS = [
     '序号', '质量计划名称', '文件编号', '厂内编号', '质保分级', '版本号',
     '发布日期', '实际提交日期', '审批/实施状态', '批准函号', '负责单位',
 ]
+TARGET_COL_COUNT = len(HEADERS)
 TABLE_SETTINGS = (
     {'vertical_strategy': 'lines', 'horizontal_strategy': 'lines'},
+    {'vertical_strategy': 'lines', 'horizontal_strategy': 'text'},
     {'vertical_strategy': 'text', 'horizontal_strategy': 'text'},
 )
+
+_HEADER_PUNCT_RE = re.compile(r'[\s/\\()（）:：、\-_—–.。,，·;；"\'“”【】\[\]<>《》]+')
+_PURE_NUMBER_RE = re.compile(r'^\d+(?:\.\d+)?$')
+_DATE_VALUE_RE = re.compile(r'(?:19|20)\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2})?')
+_DOC_CODE_RE = re.compile(r'^(?=.*\d)[A-Za-z0-9][A-Za-z0-9\-_/.]{2,}$')
+
+# Synonyms per standard column (already normalized without whitespace/punctuation).
+COLUMN_HEADER_KEYWORDS: tuple[tuple[str, ...], ...] = (
+    ('序号', '项次', '项号', '序', 'NO', 'NUM', 'SN'),
+    ('质量计划名称', '计划名称', '文件名称', '文档名称', '项目名称', '计划标题', '文件标题', '质量计划', '名称'),
+    ('文件编号', '计划编号', '文档编号', '质量计划编号', '文件编码', '计划编码', '文件号', '图号', '编码'),
+    ('厂内编号', '内部编号', '厂内图号', '厂内编码', '内部编码', '内部图号', '自编号', '企业编号', '供方编号', '制造厂编号', '公司编号'),
+    ('质保分级', '质保等级', '质量分级', '质量等级', '核安全级别', '安全分级', 'QA分级', 'QA等级', '质保级别', '分级', '等级'),
+    ('版本号', '版本', '版次', '修订号', 'REV', 'VERSION'),
+    ('发布日期', '发布时间', '计划提交日期', '计划日期', '计划发布日期', '编制日期', '生效日期', '计划完成日期', '计划时间'),
+    ('实际提交日期', '提交日期', '实际日期', '报审日期', '提交时间', '实际完成日期', '上传日期', '报送日期', '实交日期'),
+    ('审批实施状态', '审批状态', '实施状态', '审查状态', '当前状态', '执行状态', '文件状态', '计划状态', '审批情况', '状态'),
+    ('批准函号', '批复函号', '审批函号', '批复文号', '批准文号', '发文号', '回函号', '审查意见单', '意见单号', '审批单号', '函号', '文号'),
+    ('负责单位', '责任单位', '编制单位', '制造单位', '承制单位', '供货单位', '责任部门', '负责部门', '承办单位', '供方', '单位', '部门'),
+)
+_GENERIC_HEADER_TERMS = (
+    '序', '项', '名称', '标题', '编号', '编码', '图号', '分级', '等级', '级别',
+    '版本', '版次', '日期', '时间', '状态', '情况', '函号', '文号', '单位', '部门', '供方',
+)
+_CRITICAL_ORDER_COLS = {1, 2}
 
 
 def normalized(value: str | None) -> str:
     return ''.join((value or '').split())
 
 
-def is_header(row: list) -> bool:
-    return len(row) == len(HEADERS) and all(normalized(cell) == header for cell, header in zip(row, HEADERS))
+def _normalize_header_token(value: str | None) -> str:
+    return _HEADER_PUNCT_RE.sub('', value or '').upper()
+
+
+def _clean_cell_text(value: str | None) -> str:
+    if not value:
+        return ''
+    lines = [line.strip() for line in str(value).splitlines()]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return '\n'.join(lines)
+
+
+def _match_column_indices(token: str) -> list[int]:
+    if not token or len(token) > 24 or _PURE_NUMBER_RE.match(token) or _DATE_VALUE_RE.search(token):
+        return []
+    exact = [
+        idx for idx, keywords in enumerate(COLUMN_HEADER_KEYWORDS)
+        if token in keywords
+    ]
+    if exact:
+        return exact
+    best_len = 0
+    matched: list[int] = []
+    for idx, keywords in enumerate(COLUMN_HEADER_KEYWORDS):
+        hit_len = max((len(kw) for kw in keywords if len(kw) >= 2 and kw in token), default=0)
+        if hit_len > best_len:
+            best_len = hit_len
+            matched = [idx]
+        elif hit_len > 0 and hit_len == best_len:
+            matched.append(idx)
+    return matched
+
+
+def is_header(row: list, known_headers: set[tuple[str, ...]] | None = None, row_index: int = 0) -> bool:
+    if len(row) != TARGET_COL_COUNT:
+        return False
+    tokens = tuple(_normalize_header_token(cell) for cell in row)
+    if not any(tokens):
+        return False
+
+    if known_headers:
+        if tokens in known_headers:
+            return True
+        for prev in known_headers:
+            same = sum(1 for a, b in zip(tokens, prev) if a and a == b)
+            non_empty = sum(1 for b in prev if b)
+            if non_empty >= 6 and same >= max(non_empty - 2, 7):
+                return True
+
+    # Strong data-row signals: never mistake a business row (e.g. headerless continuation) for a header.
+    if tokens[0] and _PURE_NUMBER_RE.match(tokens[0]):
+        return False
+    if any(_DATE_VALUE_RE.search(str(cell or '')) for cell in row):
+        return False
+    code_raw = normalized(row[2])
+    if code_raw and _DOC_CODE_RE.match(code_raw) and not _match_column_indices(tokens[2]):
+        return False
+
+    matched_cols = sum(1 for token in tokens if _match_column_indices(token))
+    if matched_cols >= 4:
+        return True
+
+    if row_index <= 1:
+        non_empty = [token for token in tokens if token]
+        if len(non_empty) >= 7 and all(len(t) <= 16 and not any(ch.isdigit() for ch in t) for t in non_empty):
+            generic_hits = sum(1 for t in non_empty if any(term in t for term in _GENERIC_HEADER_TERMS))
+            if generic_hits >= 5:
+                return True
+    return False
+
+
+def _detect_column_order_mismatches(header_row: list[str]) -> list[dict]:
+    mismatches = []
+    for idx, raw_cell in enumerate(header_row):
+        token = _normalize_header_token(raw_cell)
+        if not token:
+            continue
+        candidates = _match_column_indices(token)
+        if candidates and idx not in candidates:
+            suggested = candidates[0]
+            mismatches.append({
+                'columnIndex': idx + 1,
+                'expectedHeader': HEADERS[idx],
+                'actualHeader': _clean_cell_text(raw_cell).replace('\n', ''),
+                'suggestedColumnIndex': suggested + 1,
+                'suggestedHeader': HEADERS[suggested],
+            })
+    if len(mismatches) >= 2 or any((m['columnIndex'] - 1) in _CRITICAL_ORDER_COLS for m in mismatches):
+        return mismatches
+    return []
+
+
+def _is_full_width_banner(raw_row: list, row_cells: list | None, table_bbox: tuple | None) -> bool:
+    non_none = [i for i, cell in enumerate(raw_row) if cell is not None]
+    if len(non_none) != 1:
+        return False
+    only_idx = non_none[0]
+    text = _clean_cell_text(raw_row[only_idx])
+    if not text:
+        return True
+    if row_cells and table_bbox and only_idx < len(row_cells) and row_cells[only_idx] is not None:
+        table_width = max(1.0, float(table_bbox[2]) - float(table_bbox[0]))
+        cell_width = float(row_cells[only_idx][2]) - float(row_cells[only_idx][0])
+        if cell_width >= table_width * 0.65:
+            return True
+    return False
+
+
+def _resolve_table_rows(table, page_number: int, known_headers: set[tuple[str, ...]]) -> tuple[list[dict], list[dict]]:
+    extracted = table.extract() or []
+    table_rows = getattr(table, 'rows', None) or []
+    table_bbox = getattr(table, 'bbox', None)
+    active_vspans: list[tuple[float, str, bool] | None] = [None] * TARGET_COL_COUNT
+    rows_out: list[dict] = []
+    order_mismatches: list[dict] = []
+
+    for r_idx, raw_row in enumerate(extracted):
+        if len(raw_row) != TARGET_COL_COUNT:
+            continue
+        row_cells = table_rows[r_idx].cells if r_idx < len(table_rows) else None
+        if _is_full_width_banner(raw_row, row_cells, table_bbox):
+            continue
+
+        row_top: float | None = None
+        if row_cells:
+            valid_bboxes = [b for b in row_cells if b is not None]
+            if valid_bboxes:
+                row_top = min(float(b[1]) for b in valid_bboxes)
+
+        # Resolve with header-aware vertical spans first (to classify multi-row merged headers).
+        resolved_for_header: list[str] = []
+        resolved_for_data: list[str] = []
+        for c_idx, raw_cell in enumerate(raw_row):
+            if raw_cell is not None:
+                text = _clean_cell_text(raw_cell)
+                resolved_for_header.append(text)
+                resolved_for_data.append(text)
+            else:
+                span = active_vspans[c_idx]
+                if span is not None and row_top is not None and span[0] > row_top + 1.0:
+                    span_text, from_header = span[1], span[2]
+                    resolved_for_header.append(span_text)
+                    resolved_for_data.append('' if from_header else span_text)
+                else:
+                    # Horizontal merge or empty spanned slot: keep column position intact.
+                    resolved_for_header.append('')
+                    resolved_for_data.append('')
+
+        row_is_header = is_header(resolved_for_header, known_headers=known_headers, row_index=r_idx)
+
+        # Update vertical span tracking using this row's actual cell bboxes.
+        for c_idx, raw_cell in enumerate(raw_row):
+            if raw_cell is not None and row_cells and c_idx < len(row_cells) and row_cells[c_idx] is not None:
+                active_vspans[c_idx] = (float(row_cells[c_idx][3]), _clean_cell_text(raw_cell), row_is_header)
+            elif active_vspans[c_idx] is not None and row_top is not None and active_vspans[c_idx][0] <= row_top + 1.0:
+                active_vspans[c_idx] = None
+
+        if row_is_header:
+            known_headers.add(tuple(_normalize_header_token(c) for c in resolved_for_header))
+            mismatches = _detect_column_order_mismatches(resolved_for_header)
+            if mismatches:
+                order_mismatches.append({
+                    'page': page_number,
+                    'detectedHeaders': [_clean_cell_text(c).replace('\n', '') for c in resolved_for_header],
+                    'mismatches': mismatches,
+                })
+            continue
+
+        if not any(resolved_for_data):
+            continue
+
+        rows_out.append({
+            'page': page_number,
+            'tableRow': r_idx + 1,
+            'values': resolved_for_data,
+        })
+
+    return rows_out, order_mismatches
+
+
+def _find_target_tables(page) -> list:
+    """Find all 11-column target tables on a page."""
+    for s_idx, settings in enumerate(TABLE_SETTINGS):
+        tables = page.find_tables(table_settings=settings) or []
+        matched = []
+        for table in tables:
+            extracted = table.extract() or []
+            if not extracted:
+                continue
+            col_counts = {len(r) for r in extracted}
+            if col_counts == {TARGET_COL_COUNT}:
+                # For pure text fallback, require at least 2 rows or a recognizable header to avoid paragraph noise.
+                if s_idx == len(TABLE_SETTINGS) - 1 and len(extracted) < 2 and not is_header(extracted[0]):
+                    continue
+                matched.append(table)
+        if matched:
+            matched.sort(key=lambda t: (float(t.bbox[1]) if getattr(t, 'bbox', None) else 0.0))
+            return matched
+    return []
+
+
+def _consolidate_order_warnings(raw_warnings: list[dict]) -> list[dict]:
+    grouped: dict[tuple, dict] = {}
+    for item in raw_warnings:
+        sig = tuple((m['columnIndex'], m['actualHeader'], m['suggestedColumnIndex']) for m in item['mismatches'])
+        if sig not in grouped:
+            grouped[sig] = {
+                'pages': [item['page']],
+                'detectedHeaders': item['detectedHeaders'],
+                'mismatches': item['mismatches'],
+            }
+        elif item['page'] not in grouped[sig]['pages']:
+            grouped[sig]['pages'].append(item['page'])
+    result = []
+    for entry in grouped.values():
+        pages_str = '、'.join(str(p) for p in entry['pages'])
+        details = '，'.join(
+            f'第 {m["columnIndex"]} 列为“{m["actualHeader"]}”（标准列为“{m["expectedHeader"]}”）'
+            for m in entry['mismatches'][:4]
+        )
+        if len(entry['mismatches']) > 4:
+            details += f' 等共 {len(entry["mismatches"])} 列'
+        result.append({
+            'pages': entry['pages'],
+            'detectedHeaders': entry['detectedHeaders'],
+            'mismatches': entry['mismatches'],
+            'message': f'第 {pages_str} 页表头列顺序疑似变化（{details}），请人工核对字段对应关系',
+        })
+    return result
 
 
 def extract(payload: bytes) -> dict:
@@ -33,53 +291,52 @@ def extract(payload: bytes) -> dict:
         raise ValueError('请上传有效的 PDF 文件')
     import pdfplumber
 
-    rows, pages = [], []
+    rows: list[dict] = []
+    pages: list[int] = []
+    raw_order_warnings: list[dict] = []
+    known_headers: set[tuple[str, ...]] = set()
     has_text = False
     try:
         with pdfplumber.open(io.BytesIO(payload)) as pdf:
             for page_number, page in enumerate(pdf.pages, 1):
                 page_text = page.extract_text() or ''
                 has_text |= bool(page_text.strip())
-                matched = False
-                for settings in TABLE_SETTINGS:
-                    for table in page.find_tables(table_settings=settings):
-                        extracted = table.extract()
-                        header_positions = [i for i, row in enumerate(extracted) if is_header(row)]
-                        if not header_positions:
-                            continue
-                        if matched:
-                            raise ValueError(f'第 {page_number} 页发现多张指定表头的表格，请人工核对')
-                        matched = True
-                        start = header_positions[0] + 1
-                        for row_number, row in enumerate(extracted[start:], start + 1):
-                            if is_header(row):
-                                continue
-                            if len(row) != len(HEADERS) or any(cell is None for cell in row):
-                                raise ValueError(f'第 {page_number} 页表格第 {row_number} 行无法可靠归入 11 列，请检查 PDF')
-                            values = [cell.strip() for cell in row]
-                            if not any(values):
-                                continue
-                            if len(rows) >= MAX_ROWS:
-                                raise ValueError('清单最多支持 10000 条记录')
-                            rows.append({'page': page_number, 'tableRow': row_number, 'values': values})
-                    if matched:
-                        break
-                if matched:
+                matched_tables = _find_target_tables(page)
+                if matched_tables:
+                    page_rows = []
+                    for table in matched_tables:
+                        t_rows, t_order_warnings = _resolve_table_rows(table, page_number, known_headers)
+                        page_rows.extend(t_rows)
+                        raw_order_warnings.extend(t_order_warnings)
+                    if len(rows) + len(page_rows) > MAX_ROWS:
+                        raise ValueError('清单最多支持 10000 条记录')
+                    rows.extend(page_rows)
                     pages.append(page_number)
-                elif ''.join(HEADERS) in normalized(page_text):
-                    raise ValueError(f'第 {page_number} 页有指定表头，但无法可靠识别 11 列表格，请检查 PDF')
             total_pages = len(pdf.pages)
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError('PDF 读取失败，请检查文件是否损坏或加密') from exc
+
     if not pages:
         if not has_text:
             raise ValueError('PDF 没有可提取的文本层，扫描件需要 OCR；本轮暂不支持')
-        raise ValueError('未找到指定的质量计划清单表格')
+        raise ValueError('未识别到质量计划清单，请检查上传文件')
     if not rows:
-        raise ValueError('找到指定表头，但表格没有数据行')
-    return {'headers': HEADERS, 'rows': rows, 'matchedPages': pages, 'matchedPageCount': len(pages), 'totalPages': total_pages, 'rowCount': len(rows)}
+        raise ValueError('识别到 11 列表格，但没有可导入的数据行')
+
+    column_order_warnings = _consolidate_order_warnings(raw_order_warnings)
+    warnings = [item['message'] for item in column_order_warnings]
+    return {
+        'headers': HEADERS,
+        'rows': rows,
+        'matchedPages': pages,
+        'matchedPageCount': len(pages),
+        'totalPages': total_pages,
+        'rowCount': len(rows),
+        'columnOrderWarnings': column_order_warnings,
+        'warnings': warnings,
+    }
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:

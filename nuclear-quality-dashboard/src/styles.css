@@ -371,9 +371,12 @@ td.plan-name { max-width: 255px; overflow: hidden; color: #344a60; font-size: 11
 .ghost-button { min-height: 39px; padding: 0 14px; border: 1px solid #dbe6ef; border-radius: 9px; color: #5d7389; background: white; font-size: 12px; font-weight: 700; }
 .ghost-button:hover { background: #f7fbff; }
 .ghost-button:disabled { opacity: .45; cursor: not-allowed; }
-.error-banner, .loading-banner { margin-bottom: 14px; padding: 12px 14px; border-radius: 10px; font-size: 12px; }
+.error-banner, .loading-banner, .warning-banner { margin-bottom: 14px; padding: 12px 14px; border-radius: 10px; font-size: 12px; }
 .error-banner { color: #a14343; background: #fff1f1; border: 1px solid #f0d0d0; }
 .loading-banner { color: #3d6f88; background: #eef8fb; border: 1px solid #d5ebf2; }
+.warning-banner { color: #8a5300; background: #fff8e6; border: 1px solid #f0d799; line-height: 1.5; }
+.warning-list { margin: 6px 0 0; padding-left: 18px; }
+.warning-list li + li { margin-top: 2px; }
 .service-dot.offline, .live-dot.offline { background: #e36b6b; box-shadow: 0 0 0 4px rgba(227,107,107,.12); }
 .page-panel { padding: 19px 21px; }
 .empty-cell { text-align: center; color: #9aabba; padding: 28px 0 !important; }

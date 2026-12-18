@@ -94,7 +94,7 @@ class PdfCatalogTests(unittest.TestCase):
         # A failed import must leave the last committed batch visible.
         failed = self.client.post('/api/catalog/pdf/import?filename=错误.pdf', content=make_pdf(target=False), headers=self.auth)
         self.assertEqual(400, failed.status_code)
-        self.assertIn('未找到指定的质量计划清单表格', failed.json()['detail'])
+        self.assertIn('未识别到质量计划清单，请检查上传文件', failed.json()['detail'])
         self.assertEqual(55, self.client.get('/api/catalog/pdf/latest').json()['total'])
 
         # A database error halfway through row insertion rolls the new batch back.
@@ -116,7 +116,7 @@ class PdfCatalogTests(unittest.TestCase):
         self.assertEqual(401, self.client.post('/api/catalog/pdf/preview', content=make_pdf()).status_code)
         scanned = self.client.post('/api/catalog/pdf/preview', content=make_pdf(target=False, text_layer=False), headers=self.auth)
         # The unrelated table contains text; a truly image-only PDF is checked separately.
-        self.assertIn('未找到指定的质量计划清单表格', scanned.json()['detail'])
+        self.assertIn('未识别到质量计划清单，请检查上传文件', scanned.json()['detail'])
         blank = io.BytesIO()
         SimpleDocTemplate(blank).build([PageBreak()])
         response = self.client.post('/api/catalog/pdf/preview', content=blank.getvalue(), headers=self.auth)
@@ -188,6 +188,196 @@ class PdfCatalogTests(unittest.TestCase):
         self.assertEqual(200, edited.status_code, edited.text)
         self.assertEqual('手工计划-已改', edited.json()['values'][1])
         self.assertIsNone(edited.json()['page'])
+
+    def test_variant_headers_repeated_and_headerless_continuation(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        variant_header = [
+            '项\n次', '计划 名称（核电）', '文档/编号', '内部-编号', '质保\n等级', '版次:',
+            '计划发布\n日期', '提交 日期', '当前/审批状态', '批复文号', '责任\n单位',
+        ]
+        widths = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ])
+
+        def make_rows(start, count):
+            return [
+                [str(i), f'变体计划{i}', f'VAR-{i:03}', f'IN-{i:03}', 'Q1', 'B0', '2026-12-01', '2026-12-02', '已批准', f'批复{i}', '承制甲']
+                for i in range(start, start + count)
+            ]
+
+        story = [
+            Table([variant_header, *make_rows(1, 3)], colWidths=widths, style=style),
+            PageBreak(),
+            # Page 2: repeated variant header
+            Table([variant_header, *make_rows(4, 3)], colWidths=widths, style=style),
+            PageBreak(),
+            # Page 3: headerless continuation page — first row (7) must NOT be dropped
+            Table(make_rows(7, 3), colWidths=widths, style=style),
+        ]
+        doc.build(story)
+
+        res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, res.status_code, res.text)
+        data = res.json()
+        self.assertEqual([1, 2, 3], data['matchedPages'])
+        self.assertEqual(9, data['rowCount'])
+        self.assertEqual([], data['columnOrderWarnings'])
+        self.assertEqual([], data['warnings'])
+        self.assertEqual([f'VAR-{i:03}' for i in range(1, 10)], [r['values'][2] for r in data['rows']])
+        self.assertEqual('7', data['rows'][6]['values'][0])
+        self.assertEqual('变体计划7', data['rows'][6]['values'][1])
+        self.assertEqual(3, data['rows'][6]['page'])
+
+    def test_empty_cells_merged_cells_and_multiline_no_column_shift(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        header = ['序号', '质量计划名称', '文件编号', '厂内编号', '质保分级', '版本号', '发布日期', '实际提交日期', '审批状态', '批准函号', '负责单位']
+        widths = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        rows = [
+            header,
+            ['1', '多行\n质量计划一', 'MERGE-001', '', 'Q1', 'A', '2026-12-01', '', '编制中', '', '合并单位甲'],
+            ['2', '质量计划二', 'MERGE-002', 'IN-002', '', 'B', '', '2026-12-05', '待审批', '函-002', ''],
+            ['3', '全空中间列', 'MERGE-003', '', '', '', '', '', '', '', '独立单位乙'],
+        ]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('SPAN', (4, 1), (4, 2)),    # vertically merged 质保分级 across rows 1-2
+            ('SPAN', (10, 1), (10, 2)),  # vertically merged 负责单位 across rows 1-2
+        ])
+        doc.build([Table(rows, colWidths=widths, style=style)])
+
+        res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, res.status_code, res.text)
+        data = res.json()
+        self.assertEqual(3, data['rowCount'])
+        self.assertEqual([], data['warnings'])
+
+        r1, r2, r3 = [r['values'] for r in data['rows']]
+        self.assertEqual('多行\n质量计划一', r1[1])
+        self.assertEqual('MERGE-001', r1[2])
+        self.assertEqual('', r1[3])
+        self.assertEqual('Q1', r1[4])
+        self.assertEqual('', r1[7])
+        self.assertEqual('', r1[9])
+        self.assertEqual('合并单位甲', r1[10])
+
+        # Row 2 inherits vertically merged Q1 and 合并单位甲 without shifting other columns
+        self.assertEqual('MERGE-002', r2[2])
+        self.assertEqual('IN-002', r2[3])
+        self.assertEqual('Q1', r2[4])
+        self.assertEqual('B', r2[5])
+        self.assertEqual('', r2[6])
+        self.assertEqual('2026-12-05', r2[7])
+        self.assertEqual('函-002', r2[9])
+        self.assertEqual('合并单位甲', r2[10])
+
+        # Row 3 keeps all empty middle columns in place; col 10 stays 独立单位乙
+        self.assertEqual('MERGE-003', r3[2])
+        self.assertEqual(['', '', '', '', '', '', ''], r3[3:10])
+        self.assertEqual('独立单位乙', r3[10])
+
+    def test_non_11_col_pages_skipped_silently_without_stitching(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        header11 = ['序号', '计划名称', '文件编号', '厂内编号', '质保分级', '版本号', '发布日期', '实际提交日期', '审批状态', '批准函号', '负责单位']
+        widths11 = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+        ])
+        page1_rows = [header11, ['1', '正常一', 'ABN-001', 'I1', 'Q1', 'A', '2026-12-01', '', '待审批', '', '单位A']]
+        # Page 2: non-target 9-column approval/other table — skipped silently without stitching
+        other_rows = [
+            ['序号', '计划名称', '文件编号', '质保分级', '版本号', '发布日期', '审批状态', '批准函号', '负责单位'],
+            ['2', '非目标表不应拼凑', 'ABN-BAD', 'Q1', 'A', '2026-12-02', '待审批', '', '单位B'],
+        ]
+        page3_rows = [header11, ['3', '正常三', 'ABN-003', 'I3', 'Q1', 'A', '2026-12-03', '', '已批准', '函3', '单位C']]
+
+        doc.build([
+            Table(page1_rows, colWidths=widths11, style=style),
+            PageBreak(),
+            Table(other_rows, colWidths=[40, 120, 100, 70, 60, 90, 90, 90, 90], style=style),
+            PageBreak(),
+            Table(page3_rows, colWidths=widths11, style=style),
+        ])
+
+        res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, res.status_code, res.text)
+        data = res.json()
+        self.assertEqual([1, 3], data['matchedPages'])
+        self.assertEqual(3, data['totalPages'])
+        self.assertEqual(2, data['rowCount'])
+        self.assertEqual(['ABN-001', 'ABN-003'], [r['values'][2] for r in data['rows']])
+        self.assertNotIn('abnormalPages', data)
+        self.assertEqual([], data['warnings'])
+
+    def test_swapped_column_order_triggers_warning(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        # Swapped col 1 (文件编号) and col 2 (质量计划名称)
+        swapped_header = ['序号', '文件编号', '质量计划名称', '厂内编号', '质保分级', '版本号', '发布日期', '实际提交日期', '审批状态', '批准函号', '负责单位']
+        widths = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+        ])
+        doc.build([Table([
+            swapped_header,
+            ['1', 'SWAP-001', '互换列计划', 'IN-1', 'Q1', 'A', '2026-12-01', '', '待审批', '', '单位甲'],
+        ], colWidths=widths, style=style)])
+
+        res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, res.status_code, res.text)
+        data = res.json()
+        self.assertEqual(1, data['rowCount'])
+        self.assertEqual(1, len(data['columnOrderWarnings']))
+        self.assertEqual([1], data['columnOrderWarnings'][0]['pages'])
+        self.assertIn('列顺序', data['columnOrderWarnings'][0]['message'])
+
+    def test_two_row_merged_header_not_imported_as_data(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        rows = [
+            ['序号', '质量计划名称', '文件编号', '厂内编号', '质保分级', '版本号', '日期信息', '', '审批状态', '批准函号', '负责单位'],
+            ['', '', '', '', '', '', '发布日期', '实际提交日期', '', '', ''],
+            ['1', '双行表头计划', 'TWO-001', 'IN-1', 'Q1', 'A', '2026-12-01', '2026-12-02', '待审批', '', '单位甲'],
+        ]
+        widths = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+            ('SPAN', (0, 0), (0, 1)),
+            ('SPAN', (1, 0), (1, 1)),
+            ('SPAN', (2, 0), (2, 1)),
+            ('SPAN', (3, 0), (3, 1)),
+            ('SPAN', (4, 0), (4, 1)),
+            ('SPAN', (5, 0), (5, 1)),
+            ('SPAN', (6, 0), (7, 0)),
+            ('SPAN', (8, 0), (8, 1)),
+            ('SPAN', (9, 0), (9, 1)),
+            ('SPAN', (10, 0), (10, 1)),
+        ])
+        doc.build([Table(rows, colWidths=widths, style=style)])
+
+        res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, res.status_code, res.text)
+        data = res.json()
+        self.assertEqual(1, data['rowCount'])
+        self.assertEqual('TWO-001', data['rows'][0]['values'][2])
+        self.assertEqual('2026-12-01', data['rows'][0]['values'][6])
+        self.assertEqual('2026-12-02', data['rows'][0]['values'][7])
+        self.assertEqual('单位甲', data['rows'][0]['values'][10])
 
 
 if __name__ == '__main__':
