@@ -379,6 +379,74 @@ class PdfCatalogTests(unittest.TestCase):
         self.assertEqual('2026-12-02', data['rows'][0]['values'][7])
         self.assertEqual('单位甲', data['rows'][0]['values'][10])
 
+    def test_multiline_file_code_extraction_save_and_legacy_read(self):
+        stream = io.BytesIO()
+        doc = SimpleDocTemplate(stream, pagesize=(950, 750), leftMargin=25, rightMargin=25, topMargin=25, bottomMargin=25)
+        header = ['序号', '质量计划名称', '文件编号', '厂内编号', '质保分级', '版本号', '发布日期', '实际提交日期', '审批状态', '批准函号', '负责单位']
+        # Deliberately narrow code column with wrapped multi-line codes + spaces/tabs/fullwidth spaces
+        rows = [
+            header,
+            ['1', '主泵质量计划\n第一行', 'HYT-MS80-VQ\nH-YHPE5001', 'IN-001', 'Q1', 'A', '2026-12-01', '', '待审批', '', '单位甲'],
+            ['2', '稳压器质量计划\n第二行', 'HYT-MS80-VQ \t\u3000\nH-YHPE00037', 'IN-002', 'Q1', 'B', '2026-12-02', '', '已批准', '函02', '单位乙'],
+        ]
+        widths = [40, 110, 95, 90, 60, 55, 85, 85, 90, 90, 90]
+        style = TableStyle([
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
+            ('FONTNAME', (0, 0), (-1, -1), 'STSong-Light'),
+            ('FONTSIZE', (0, 0), (-1, -1), 7),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ])
+        doc.build([Table(rows, colWidths=widths, style=style)])
+
+        # 1. Preview returns joined continuous file codes, preserves multiline name, keeps two distinct rows
+        preview_res = self.client.post('/api/catalog/pdf/preview', content=stream.getvalue(), headers=self.auth)
+        self.assertEqual(200, preview_res.status_code, preview_res.text)
+        preview = preview_res.json()
+        self.assertEqual(2, preview['rowCount'])
+        self.assertEqual('HYT-MS80-VQH-YHPE5001', preview['rows'][0]['values'][2])
+        self.assertEqual('HYT-MS80-VQH-YHPE00037', preview['rows'][1]['values'][2])
+        self.assertEqual('主泵质量计划\n第一行', preview['rows'][0]['values'][1])
+        self.assertEqual('稳压器质量计划\n第二行', preview['rows'][1]['values'][1])
+
+        # 2. Commit & DB persistence store continuous file codes
+        saved = self.client.post(
+            '/api/catalog/pdf/commit',
+            headers=self.auth,
+            json={
+                'filename': '换行编号清单.pdf',
+                'headers': preview['headers'],
+                'rows': preview['rows'],
+                'matchedPages': preview['matchedPages'],
+                'totalPages': preview['totalPages'],
+            },
+        )
+        self.assertEqual(200, saved.status_code, saved.text)
+        batch_id = saved.json()['batchId']
+        loaded = self.client.get(f'/api/catalog/pdf/batches/{batch_id}').json()
+        self.assertEqual('HYT-MS80-VQH-YHPE5001', loaded['rows'][0]['values'][2])
+        self.assertEqual('HYT-MS80-VQH-YHPE00037', loaded['rows'][1]['values'][2])
+
+        # 3. Historical DB row with raw newline/spaces is normalized on read without mutating SQLite
+        import json as _json
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                'INSERT INTO pdf_catalog_batches (id, filename, imported_at, matched_pages, total_pages, row_count) VALUES (99, ?, ?, ?, ?, ?)',
+                ('历史清单.pdf', '2026-11-01T00:00:00+08:00', '[1]', 1, 2),
+            )
+            legacy1 = ['1', '历史\n计划1', 'HYT-MS80-VQ\nH-YHPE5001', '', 'Q1', 'A', '', '', '', '', '旧单位']
+            legacy2 = ['2', '历史\n计划2', 'HYT-MS80-VQ\u3000\n H-YHPE00037', '', 'Q1', 'A', '', '', '', '', '旧单位']
+            conn.execute('INSERT INTO pdf_catalog_rows VALUES (99, 1, 1, 2, ?)', (_json.dumps(legacy1, ensure_ascii=False),))
+            conn.execute('INSERT INTO pdf_catalog_rows VALUES (99, 2, 1, 3, ?)', (_json.dumps(legacy2, ensure_ascii=False),))
+
+        legacy_loaded = self.client.get('/api/catalog/pdf/batches/99').json()
+        self.assertEqual('HYT-MS80-VQH-YHPE5001', legacy_loaded['rows'][0]['values'][2])
+        self.assertEqual('HYT-MS80-VQH-YHPE00037', legacy_loaded['rows'][1]['values'][2])
+        self.assertEqual('历史\n计划1', legacy_loaded['rows'][0]['values'][1])
+        # Verify raw historical DB row was NOT mutated
+        with sqlite3.connect(self.path) as conn:
+            raw_json = conn.execute('SELECT values_json FROM pdf_catalog_rows WHERE batch_id=99 AND row_index=1').fetchone()[0]
+        self.assertIn('\\n', raw_json)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,7 @@ HEADERS = [
     '发布日期', '实际提交日期', '审批/实施状态', '批准函号', '负责单位',
 ]
 TARGET_COL_COUNT = len(HEADERS)
+FILE_CODE_COL = 2
 TABLE_SETTINGS = (
     {'vertical_strategy': 'lines', 'horizontal_strategy': 'lines'},
     {'vertical_strategy': 'lines', 'horizontal_strategy': 'text'},
@@ -23,6 +24,7 @@ TABLE_SETTINGS = (
 )
 
 _HEADER_PUNCT_RE = re.compile(r'[\s/\\()（）:：、\-_—–.。,，·;；"\'“”【】\[\]<>《》]+')
+_FILE_CODE_WS_RE = re.compile(r'[\s\u00a0\u3000\u200b\u200c\u200d\ufeff]+')
 _PURE_NUMBER_RE = re.compile(r'^\d+(?:\.\d+)?$')
 _DATE_VALUE_RE = re.compile(r'(?:19|20)\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2})?')
 _DOC_CODE_RE = re.compile(r'^(?=.*\d)[A-Za-z0-9][A-Za-z0-9\-_/.]{2,}$')
@@ -50,6 +52,21 @@ _CRITICAL_ORDER_COLS = {1, 2}
 
 def normalized(value: str | None) -> str:
     return ''.join((value or '').split())
+
+
+def normalize_file_code(value: str | None) -> str:
+    """Strip internal line breaks, spaces, tabs, and fullwidth spaces from a single file-code cell."""
+    if value is None:
+        return ''
+    return _FILE_CODE_WS_RE.sub('', str(value))
+
+
+def _normalize_loaded_values(values: list) -> list:
+    if isinstance(values, list) and len(values) > FILE_CODE_COL:
+        out = list(values)
+        out[FILE_CODE_COL] = normalize_file_code(out[FILE_CODE_COL])
+        return out
+    return values
 
 
 def _normalize_header_token(value: str | None) -> str:
@@ -226,6 +243,7 @@ def _resolve_table_rows(table, page_number: int, known_headers: set[tuple[str, .
         if not any(resolved_for_data):
             continue
 
+        resolved_for_data[FILE_CODE_COL] = normalize_file_code(resolved_for_data[FILE_CODE_COL])
         rows_out.append({
             'page': page_number,
             'tableRow': r_idx + 1,
@@ -353,7 +371,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 def _normalize_row_values(values) -> list[str]:
     if not isinstance(values, list) or len(values) != len(HEADERS):
         raise ValueError('每行必须包含完整的 11 列')
-    return ['' if cell is None else str(cell) for cell in values]
+    normalized_values = ['' if cell is None else str(cell) for cell in values]
+    normalized_values[FILE_CODE_COL] = normalize_file_code(normalized_values[FILE_CODE_COL])
+    return normalized_values
 
 
 def _validate_editable_values(values: list[str]) -> list[str]:
@@ -507,7 +527,7 @@ def get_batch(batch_id: int, page: int = 1, page_size: int = 50) -> dict:
                     'rowIndex': r['row_index'],
                     'rowId': f"{batch['id']}:{r['row_index']}",
                     **_page_fields(r['page_number'], r['table_row']),
-                    'values': json.loads(r['values_json']),
+                    'values': _normalize_loaded_values(json.loads(r['values_json'])),
                 }
                 for r in rows
             ],
@@ -565,7 +585,7 @@ def load_all_rows_for_batches(batch_ids: list[int]) -> tuple[list[dict], list[di
         filename_by_id = {b['id']: b['filename'] for b in batches}
         mine = []
         for r in data_rows:
-            values = json.loads(r['values_json'])
+            values = _normalize_loaded_values(json.loads(r['values_json']))
             bid = int(r['batch_id'])
             mine.append({
                 'batchId': bid,

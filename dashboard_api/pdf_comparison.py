@@ -7,7 +7,7 @@ from collections import OrderedDict
 from contextlib import closing
 
 from .db import SOURCES, resolve_db_path
-from .pdf_catalog import latest, load_all_rows_for_batches
+from .pdf_catalog import latest, load_all_rows_for_batches, normalize_file_code
 
 
 def clean(value) -> str:
@@ -146,7 +146,7 @@ def compare(q: str = '', view: str = '全部', page: int = 1, page_size: int = 2
 
     for row in mine_rows:
         values = row['values']
-        code, version = clean(values[2]), clean(values[5])
+        code, version = normalize_file_code(values[2]), clean(values[5])
         item = {
             'name': clean(values[1]),
             'originalCode': code,
@@ -229,7 +229,8 @@ def compare_sections(q: str = '', pages: dict | None = None, page_size: int = 10
         if group['category'] == '待核对':
             key = 'review'
         elif group['ownerCount'] and group['mineCount']:
-            key = 'oneToMany' if group['mineCount'] == 1 and group['ownerCount'] > 1 else 'otherMatched'
+            # First box displays both 1-to-1 and 1-to-many (mineCount == 1); otherMatched keeps many-to-1 / many-to-many only.
+            key = 'oneToMany' if group['mineCount'] == 1 else 'otherMatched'
         elif group['mineCount']:
             key = 'mineOnly'
         else:

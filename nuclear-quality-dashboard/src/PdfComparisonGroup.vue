@@ -8,7 +8,11 @@ defineProps({ group: { type: Object, required: true } })
       <div>
         <strong>{{ group.matchCode || '文件编号缺失' }}</strong>
         <span v-if="group.category === '待核对'" class="status-badge badge-orange">待核对</span>
-        <span v-else-if="group.ownerCount && group.mineCount" class="muted-cell">{{ group.relation }}</span>
+        <span
+          v-else-if="group.ownerCount && group.mineCount"
+          class="status-badge"
+          :class="group.relation === '一对一' ? 'badge-green' : group.relation === '一对多' ? 'badge-blue' : 'badge-purple'"
+        >{{ group.relation }}</span>
       </div>
       <b>我方 {{ group.mineCount }} 条 ↔ 业主 {{ group.ownerCount }} 条</b>
     </div>

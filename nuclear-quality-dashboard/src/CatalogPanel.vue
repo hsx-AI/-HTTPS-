@@ -658,10 +658,10 @@ onMounted(() => {})
           </div>
           <div class="table-scroll pdf-preview-scroll" tabindex="0">
             <table class="dense-table pdf-full-table">
-              <thead><tr><th v-for="header in job.preview.headers" :key="header">{{ header }}</th></tr></thead>
+              <thead><tr><th v-for="(header, hIdx) in job.preview.headers" :key="header" :class="{ 'pdf-code-col': hIdx === 2 }">{{ header }}</th></tr></thead>
               <tbody>
                 <tr v-for="(row, i) in job.preview.rows" :key="i" :title="row.page ? `第 ${row.page} 页 第 ${row.tableRow} 行` : ''">
-                  <td v-for="(cell, j) in row.values" :key="j">
+                  <td v-for="(cell, j) in row.values" :key="j" :class="{ 'pdf-code-col': j === 2 }">
                     <input v-model="row.values[j]" class="cell-edit" />
                   </td>
                 </tr>
@@ -733,13 +733,13 @@ onMounted(() => {})
       <table class="dense-table pdf-full-table">
         <thead>
           <tr>
-            <th v-for="header in PDF_HEADERS" :key="header">{{ header }}</th>
+            <th v-for="(header, hIdx) in PDF_HEADERS" :key="header" :class="{ 'pdf-code-col': hIdx === 2 }">{{ header }}</th>
             <th v-if="isEditMode" class="catalog-row-actions-col">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="row in editor.rows" :key="row.rowId">
-            <td v-for="(cell, j) in (row.editing ? row.draft : row.values)" :key="`${row.rowId}-${j}`">
+            <td v-for="(cell, j) in (row.editing ? row.draft : row.values)" :key="`${row.rowId}-${j}`" :class="{ 'pdf-code-col': j === 2 }">
               <input v-if="isEditMode && row.editing" v-model="row.draft[j]" class="cell-edit" />
               <span v-else>{{ cell }}</span>
             </td>
@@ -814,8 +814,8 @@ onMounted(() => {})
       <div class="compare-section-title">
         <span class="compare-section-index" aria-hidden="true">01</span>
         <div>
-          <h2>我方一对多</h2>
-          <p>我方一条 PDF 清单，对应多条 AE／广核记录。</p>
+          <h2>我方一对一 / 我方一对多</h2>
+          <p>我方一条质量计划，对应一条或多条 AE／广核记录。</p>
         </div>
       </div>
       <div class="compare-section-meta">
@@ -831,7 +831,7 @@ onMounted(() => {})
         <PdfComparisonGroup v-for="group in section('oneToMany').groups" :key="group.key" :group="group" />
         <p v-if="comparison.hasPdf && !section('oneToMany').total" class="empty-cell">暂无记录</p>
       </div>
-      <div v-if="section('oneToMany').total > 0" class="pager catalog-section-pager" role="navigation" aria-label="我方一对多分页">
+      <div v-if="section('oneToMany').total > 0" class="pager catalog-section-pager" role="navigation" aria-label="我方一对一 / 我方一对多分页">
         <span class="catalog-pager-total">共 {{ section('oneToMany').total }} 组</span>
         <div class="catalog-page-nav">
           <button class="ghost-button catalog-page-nav-btn" type="button" :disabled="sectionPages.oneToMany <= 1 || compareLoading" @click="changeSectionPage('oneToMany', -1)">上一页</button>
@@ -850,11 +850,10 @@ onMounted(() => {})
           <button class="ghost-button catalog-page-nav-btn" type="button" :disabled="sectionPages.oneToMany >= sectionPageCount('oneToMany') || compareLoading" @click="changeSectionPage('oneToMany', 1)">下一页</button>
         </div>
       </div>
-      <details class="compare-extra">
+      <details v-if="section('otherMatched').total > 0" class="compare-extra">
         <summary>其他已匹配记录（{{ section('otherMatched').total }} 组）</summary>
         <div class="compare-groups">
           <PdfComparisonGroup v-for="group in section('otherMatched').groups" :key="group.key" :group="group" />
-          <p v-if="!section('otherMatched').total" class="empty-cell">暂无记录</p>
         </div>
       </details>
       <details class="compare-extra">
